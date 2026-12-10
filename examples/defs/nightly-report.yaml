@@ -1,0 +1,48 @@
+apiVersion: jobque/v1
+kind: Job
+metadata:
+  name: nightly-report
+spec:
+  class: batch
+  priority: 5
+  retryLimit: 3
+  timeoutSeconds: 3600
+  output: /var/jobque/out/nightly-report.log
+  error: /var/jobque/out/nightly-report.err
+  join: oe
+  steps:
+    - name: sample
+      # 入力 CSV も definition 内で生成するので外部データ不要
+      image: python:3.12-alpine
+      command: ["python3", "-c", "f=open('/data/input.csv','w')\nprint('date,amount',file=f)\nprint('2026-11-26,123.45',file=f)\nprint('2026-11-27,67.89',file=f)\nf.close()\nprint('sample csv written')"]
+      resources:
+        cpu: 1
+        memory: 256Mi
+      outputs:
+        - name: input
+          dsn: /data/input.csv
+          disp: NEW
+    - name: report
+      # レポートは PDF 生成ライブラリ不要の JSON サマリ
+      image: python:3.12-alpine
+      command: ["python3", "-c", "import json\nrows=[l.strip().split(',') for l in open('/data/input.csv') if l.strip()][1:]\ntotal=sum(float(r[1]) for r in rows)\nf=open('/data/reports/nightly.json','w')\nprint(json.dumps({'rows':len(rows),'total':total}),file=f)\nf.close()\nprint('nightly rows',len(rows),'total',total)"]
+      resources:
+        cpu: 2
+        memory: 4Gi
+      inputs:
+        - name: input
+          dsn: /data/input.csv
+          disp: SHR
+      outputs:
+        - name: report
+          dsn: /data/reports/nightly.json
+          disp: NEW
+  schedule:
+    enabled: true
+    timezone: Asia/Tokyo
+    freq: daily
+    interval: 1
+    time: "22:00"
+    overlap: skip
+    catchUp: false
+    maxRuns: 30

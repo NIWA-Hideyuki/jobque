@@ -1,0 +1,12 @@
+/target/
+/defs/
+/root/
+/backups/
+*.db
+*.db-shm
+*.db-wal
+*.sha256
+*.sock
+*.log
+*.prom
+.env

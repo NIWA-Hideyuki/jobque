@@ -1,0 +1,1388 @@
+//! Execution engine: Docker (or local test runner) with lease, timeout,
+//! retry, scratch management and startup recovery.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions, Permissions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::db::Db;
+use crate::docker_run;
+use crate::model::*;
+use crate::policy::{ImageProfile, SecurityPolicy};
+use crate::util::{
+    epoch_now, iso_from, iso_now, iso_to, parse_memory, resolve_logical, rotate_log,
+};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+const FILE_MODE: u32 = 0o600;
+const DIR_MODE: u32 = 0o700;
+
+#[derive(Clone, Debug)]
+pub struct RunnerConfig {
+    pub allowed_root: String,
+    pub poll_ms: u64,
+    /// "docker" (production) or "local" (same-host test runner).
+    pub runner: String,
+    pub docker: String,
+    pub audit_days: i64,
+    /// UNSAFE: opt in to the local runner, which executes submitted commands
+    /// directly on the host without any container boundary. Defaults to false;
+    /// jobqd sets it from an explicit `--allow-local-runner` flag. The env var
+    /// is only honoured when exactly "1" and is intended for isolated tests.
+    pub allow_local: bool,
+    pub policy: Arc<SecurityPolicy>,
+}
+impl RunnerConfig {
+    pub fn new(allowed_root: &str) -> Self {
+        Self {
+            allowed_root: allowed_root.to_string(),
+            poll_ms: 300,
+            runner: std::env::var("JOBQUE_RUNNER").unwrap_or_else(|_| "docker".into()),
+            docker: std::env::var("JOBQUE_DOCKER").unwrap_or_else(|_| "docker".into()),
+            audit_days: DEFAULT_AUDIT_DAYS,
+            allow_local: std::env::var("JOBQUE_ALLOW_LOCAL_RUNNER")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            policy: Arc::new(SecurityPolicy::default()),
+        }
+    }
+
+    pub fn with_policy(mut self, policy: Arc<SecurityPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
+}
+
+fn scratch_root(cfg: &RunnerConfig) -> PathBuf {
+    PathBuf::from(&cfg.allowed_root)
+        .join(".jobque")
+        .join("scratch")
+}
+fn scratch_dir(cfg: &RunnerConfig, job_id: &str, attempt: i64) -> PathBuf {
+    scratch_root(cfg).join(job_id).join(attempt.to_string())
+}
+
+pub fn remove_scratch(cfg: &RunnerConfig, job_id: &str, attempt: Option<i64>) {
+    let target = match attempt {
+        Some(a) => scratch_dir(cfg, job_id, a),
+        None => scratch_root(cfg).join(job_id),
+    };
+    let _ = std::fs::remove_dir_all(target);
+}
+
+/// Create a directory tree with restrictive 0700 permissions. Unlike
+/// `create_dir_all`, the mode is applied to every created component.
+pub fn create_dirs_secure(path: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true).mode(DIR_MODE);
+    b.create(path)
+        .map_err(|e| format!("mkdir {}: {}", path.display(), e))
+}
+
+fn canonical_root(cfg: &RunnerConfig) -> Result<PathBuf> {
+    let p = Path::new(&cfg.allowed_root);
+    if !p.exists() {
+        create_dirs_secure(p)?;
+    }
+    std::fs::canonicalize(p).map_err(|e| format!("allowed_root {}: {}", cfg.allowed_root, e))
+}
+
+fn nearest_existing(path: &Path) -> Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    loop {
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            return Ok(cur);
+        }
+        if !cur.pop() {
+            return Err(format!("no existing ancestor for {}", path.display()));
+        }
+    }
+}
+
+/// Reject a path when any existing component is a symlink, or when its
+/// canonical location escapes `root`. Called again at execution time for
+/// every dsn/output/error path, after YAML-level lexical checks.
+fn check_path_safety(path: &Path, root: &Path) -> Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("symlink component in path: {}", cur.display()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
+        }
+    }
+    let ancestor = nearest_existing(path)?;
+    let canon_ancestor = std::fs::canonicalize(&ancestor)
+        .map_err(|e| format!("canonicalize {}: {}", ancestor.display(), e))?;
+    if !canon_ancestor.starts_with(root) {
+        return Err(format!("path {} escapes allowed root", path.display()));
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| format!("canonicalize {}: {}", path.display(), e))?;
+        if !canon.starts_with(root) {
+            return Err(format!("path {} escapes allowed root", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Open a log file with O_NOFOLLOW and mode 0600 (both on creation and on the
+/// fd itself, in case an older log had group/world readable permissions).
+fn open_log(path: &str) -> Result<File> {
+    let p = PathBuf::from(path);
+    if let Some(parent) = p.parent() {
+        create_dirs_secure(parent)?;
+    }
+    let _ = rotate_log(path, 100 * 1024 * 1024, DEFAULT_AUDIT_DAYS);
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(FILE_MODE)
+        .open(&p)
+        .map_err(|e| format!("open {}: {}", path, e))?;
+    f.set_permissions(Permissions::from_mode(FILE_MODE))
+        .map_err(|e| format!("chmod {}: {}", path, e))?;
+    Ok(f)
+}
+
+/// Open a pseudo-terminal pair `(master, slave)`.
+///
+/// `docker run -it` without `-d` refuses to start when the docker CLI's own
+/// stdin is not a terminal ("the input device is not a TTY"), even though a
+/// queued job has no interactive input. The runner gives the CLI the slave as
+/// stdin so the check passes. The master is kept open (and never written) for
+/// the run, which is exactly what `-i` means for the container: stdin stays
+/// open. A default 80x24 window keeps programs from seeing a 0x0 console.
+fn open_pty() -> std::io::Result<(File, File)> {
+    use std::ffi::CStr;
+    use std::os::fd::FromRawFd;
+
+    unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Takes ownership: every error path below closes the descriptor.
+        let master = File::from_raw_fd(fd);
+        if libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut name = [0 as libc::c_char; 128];
+        if libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let path = CStr::from_ptr(name.as_ptr()).to_string_lossy().to_string();
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&path)?;
+        let ws = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        libc::ioctl(fd, libc::TIOCSWINSZ, &ws);
+        Ok((master, slave))
+    }
+}
+
+/// Resolve a logical dsn into a real path and create its parent / empty file.
+/// Canonical containment and per-component symlink checks are enforced here,
+/// at execution time, not just when the YAML was parsed.
+fn prepare_dsn(cfg: &RunnerConfig, logical: &str, write: bool) -> Result<PathBuf> {
+    // Default logs live inside our own scratch namespace; that path is
+    // generated internally and must bypass the user-facing .jobque guard.
+    let scratch = scratch_root(cfg);
+    let real = if Path::new(logical).starts_with(&scratch) {
+        PathBuf::from(logical)
+    } else {
+        resolve_logical(&cfg.allowed_root, logical)
+            .map_err(|e| format!("dsn {}: {}", logical, e))?
+    };
+    let root = canonical_root(cfg)?;
+    check_path_safety(&real, &root)?;
+    if let Some(parent) = real.parent() {
+        create_dirs_secure(parent)?;
+        check_path_safety(&real, &root)?;
+    }
+    if write {
+        // O_NOFOLLOW makes an existing symlink at the final path an error;
+        // O_EXCL-style creation with mode 0600 is enforced by the kernel.
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(FILE_MODE)
+            .open(&real)
+            .map_err(|e| format!("create {}: {}", real.display(), e))?;
+        f.set_permissions(Permissions::from_mode(FILE_MODE))
+            .map_err(|e| format!("chmod {}: {}", real.display(), e))?;
+    }
+    Ok(real)
+}
+
+/// Prepare this attempt's scratch directory with mode 0700 and verification.
+fn prepare_scratch(cfg: &RunnerConfig, job_id: &str, attempt: i64) -> Result<PathBuf> {
+    let sd = scratch_dir(cfg, job_id, attempt);
+    let root = canonical_root(cfg)?;
+    check_path_safety(&sd, &root)?;
+    create_dirs_secure(&sd)?;
+    check_path_safety(&sd, &root)?;
+    Ok(sd)
+}
+
+fn state(db: &Db, id: &str) -> Result<JobState> {
+    Ok(db.get_job(id)?.map(|j| j.state).unwrap_or(JobState::A))
+}
+
+fn set_fields(db: &Db, id: &str, fields: &[(&str, String)]) {
+    let _ = db.set_fields(id, fields);
+}
+
+fn audit(db: &Db, action: &str, id: &str, detail: &str) {
+    let _ = db.audit("worker", action, "jobs", id, detail);
+}
+
+/// Stop and force-remove a container by its deterministic name or real id.
+/// Must run on every failure path, not only for service jobs.
+fn force_remove_container(cfg: &RunnerConfig, id: &str) {
+    if cfg.runner != "docker" || id.is_empty() {
+        return;
+    }
+    let _ = Command::new(&cfg.docker)
+        .args(["stop", "-t", "5", id])
+        .output();
+    let _ = Command::new(&cfg.docker).args(["rm", "-f", id]).output();
+}
+
+fn cleanup_container(cfg: &RunnerConfig, child_id: &str, name: &str) {
+    if cfg.runner != "docker" {
+        return;
+    }
+    if !child_id.is_empty() {
+        force_remove_container(cfg, child_id);
+    }
+    if !name.is_empty() && name != child_id {
+        force_remove_container(cfg, name);
+    }
+}
+
+pub fn container_stop(cfg: &RunnerConfig, id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    if cfg.runner == "docker" {
+        let o = Command::new(&cfg.docker)
+            .args(["stop", "-t", "5", id])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            let _ = Command::new(&cfg.docker).args(["rm", "-f", id]).output();
+        }
+    }
+    Ok(())
+}
+
+pub fn container_pause(cfg: &RunnerConfig, id: &str) -> Result<()> {
+    if cfg.runner == "docker" && !id.is_empty() {
+        let o = Command::new(&cfg.docker)
+            .args(["pause", id])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn container_unpause(cfg: &RunnerConfig, id: &str) -> Result<()> {
+    if cfg.runner == "docker" && !id.is_empty() {
+        let o = Command::new(&cfg.docker)
+            .args(["unpause", id])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn container_exists(cfg: &RunnerConfig, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    if cfg.runner == "docker" {
+        Command::new(&cfg.docker)
+            .args(["inspect", id])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+/// Failure classification follows the C worker: only genuinely transient
+/// conditions are retried. A non-zero step exit or a docker-run failure is
+/// PERMANENT and goes straight to E then A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Permanent,
+    Transient,
+}
+
+/// Map an error message to an outcome. Unknown errors are permanent; only
+/// timeout, lease expiry, service exit and network/lock transients retry.
+pub fn classify(reason: &str) -> Outcome {
+    let s = reason.to_ascii_lowercase();
+    let transient = [
+        "timeout",
+        "timed out",
+        "lease expired",
+        "stale lease",
+        "service container exited",
+        "network is unreachable",
+        "no such host",
+        "connection refused",
+        "database is locked",
+        "temporarily unavailable",
+        "ehostunreach",
+        "connection reset",
+        "broken pipe",
+    ];
+    if transient.iter().any(|p| s.contains(p)) {
+        Outcome::Transient
+    } else {
+        Outcome::Permanent
+    }
+}
+
+/// Finalize an array task: on `fail-fast`, hold active siblings with a USER
+/// hold and write the `array_failfast` audit record.
+fn array_failfast(db: &Db, job: &Job) {
+    let Some(aid) = job.array_id.as_deref() else {
+        return;
+    };
+    if aid.is_empty() {
+        return;
+    }
+    if job
+        .environment
+        .get("JOBQUE_ARRAY_ON_FAILURE")
+        .map(String::as_str)
+        != Some("fail-fast")
+    {
+        return;
+    }
+    let now = iso_now();
+    let _ = db.hold_array_siblings(aid, &now);
+    let _ = db.audit(
+        "worker",
+        "array_failfast",
+        "jobs",
+        aid,
+        &serde_json::json!({"array_id": aid, "reason": "fail-fast"}).to_string(),
+    );
+}
+
+/// Handle a failed attempt: E -> T (backoff) or A (final).
+/// Every terminal transition drops this attempt's scratch; a final archive
+/// drops all scratch for the job.
+fn fail(
+    db: &Db,
+    cfg: &RunnerConfig,
+    job: &Job,
+    outcome: Outcome,
+    reason: &str,
+    exit_status: i64,
+) -> Result<()> {
+    let now = iso_now();
+    let retries_left = job.retry_limit - (job.attempt - 1);
+    remove_scratch(cfg, &job.job_id, Some(job.attempt));
+    set_fields(
+        db,
+        &job.job_id,
+        &[
+            ("state", "E".into()),
+            ("exit_status", exit_status.to_string()),
+            ("finished_at", now.clone()),
+            ("lease_expires_at", "".into()),
+            ("container_id", "".into()),
+            ("suspended_at", "".into()),
+        ],
+    );
+    audit(
+        db,
+        "fail",
+        &job.job_id,
+        &serde_json::json!({"reason": reason, "attempt": job.attempt}).to_string(),
+    );
+    if outcome == Outcome::Transient && retries_left > 0 {
+        let backoff = 1i64 << (job.attempt - 1).clamp(0, 10);
+        let retry_at = iso_from(epoch_now() + backoff);
+        set_fields(
+            db,
+            &job.job_id,
+            &[
+                ("state", "T".into()),
+                ("execution_time", retry_at),
+                ("started_at", "".into()),
+                ("attempt", (job.attempt + 1).to_string()),
+            ],
+        );
+        audit(
+            db,
+            "retry",
+            &job.job_id,
+            &serde_json::json!({"backoff": backoff, "remaining": retries_left - 1}).to_string(),
+        );
+    } else {
+        set_fields(db, &job.job_id, &[("state", "A".into())]);
+        remove_scratch(cfg, &job.job_id, None);
+        audit(
+            db,
+            "fail_final",
+            &job.job_id,
+            &serde_json::json!({"reason": reason}).to_string(),
+        );
+        array_failfast(db, job);
+    }
+    Ok(())
+}
+
+fn succeed(db: &Db, cfg: &RunnerConfig, job: &Job) {
+    let now = iso_now();
+    remove_scratch(cfg, &job.job_id, Some(job.attempt));
+    set_fields(
+        db,
+        &job.job_id,
+        &[
+            ("state", "C".into()),
+            ("exit_status", "0".into()),
+            ("finished_at", now.clone()),
+            ("lease_expires_at", "".into()),
+            ("container_id", "".into()),
+        ],
+    );
+    audit(db, "complete", &job.job_id, "{}");
+    remove_scratch(cfg, &job.job_id, None);
+    set_fields(db, &job.job_id, &[("state", "A".into())]);
+    audit(db, "archive", &job.job_id, "{}");
+}
+
+/// Docker arguments for the container entrypoint.
+///
+/// The operator's per-image profile is a compatibility default. A definition's
+/// own `--entrypoint` is passed through in the raw run line, after this
+/// argument, and wins because docker keeps the last occurrence of a flag. The
+/// rest of the profile (user, capabilities, no-new-privileges, env) still
+/// applies unless the definition overrides the same flag.
+fn entrypoint_args(profile: Option<&ImageProfile>) -> Vec<String> {
+    profile
+        .and_then(|p| p.entrypoint.clone())
+        .map(|entrypoint| vec!["--entrypoint".to_string(), entrypoint])
+        .unwrap_or_default()
+}
+
+/// The image profile applies only when jobque owns the invocation. A
+/// definition that wrote a complete docker run line (options + image) keeps
+/// docker's own entrypoint/user/env; applying a profile entrypoint would
+/// reinterpret the definition's command as a subcommand of the image CLI.
+fn profile_for_step<'a>(
+    policy: &'a crate::policy::SecurityPolicy,
+    image: &str,
+    definition_owns_identity: bool,
+) -> Option<&'a ImageProfile> {
+    if definition_owns_identity {
+        None
+    } else {
+        policy.profile_for(image)
+    }
+}
+
+/// Docker security flags for one step. Without an image profile this is
+/// jobque's hardened default; a profile may opt out. A definition's raw
+/// `--user` / `--cap-drop` / `--security-opt` is passed through after these
+/// arguments and wins for the same flag (docker last-one-wins; list flags such
+/// as `--cap-drop` accumulate). `force_user` is `None` for a definition that
+/// wrote a complete docker run line: then the image's own user applies and
+/// jobque does not add `--user` (docker run parity).
+fn docker_security_args(
+    profile: Option<&ImageProfile>,
+    force_user: Option<(u32, u32)>,
+) -> Vec<String> {
+    let mut a = Vec::new();
+    if profile.map(|p| p.cap_drop).unwrap_or(true) {
+        a.push("--cap-drop".into());
+        a.push("ALL".into());
+    }
+    if profile.map(|p| p.no_new_privileges).unwrap_or(true) {
+        a.push("--security-opt".into());
+        a.push("no-new-privileges".into());
+    }
+    if let Some((uid, gid)) = force_user {
+        let user = profile
+            .and_then(|p| p.user.clone())
+            .unwrap_or_else(|| format!("{}:{}", uid, gid));
+        a.push("--user".into());
+        a.push(user);
+    }
+    a
+}
+
+/// Execute a job (all steps serially) and persist the terminal state.
+pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
+    // The local runner has no isolation boundary: refuse unless an operator
+    // explicitly opted in when starting the daemon.
+    if cfg.runner == "local" && !cfg.allow_local {
+        return Err("local runner disabled: it runs submitted commands on the host (UNSAFE); require explicit --allow-local-runner opt-in".into());
+    }
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| format!("no job {}", job_id))?;
+    if job.state != JobState::R {
+        return Ok(());
+    }
+    let sd = prepare_scratch(cfg, job_id, job.attempt)?;
+    // Final image policy gate: the base allowlist from daemon flags plus the
+    // user-added entries stored in the DB (`jobqtop image add`). Entries are
+    // re-read per job so additions take effect without a daemon restart.
+    let extra = if cfg.policy.user_images_allowed {
+        db.list_allowed_images().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = cfg.policy.validate_steps(&job.steps, &extra) {
+        return fail(db, cfg, &job, Outcome::Permanent, &e, 1);
+    }
+    let uid = cfg.policy.container_uid;
+    let gid = cfg.policy.container_gid;
+    let join = job.join_mode.as_deref() == Some("oe");
+    let out_path = job
+        .output_path
+        .clone()
+        .unwrap_or_else(|| sd.join("stdout.log").to_string_lossy().to_string());
+    let err_path = if join {
+        out_path.clone()
+    } else {
+        job.error_path
+            .clone()
+            .unwrap_or_else(|| sd.join("stderr.log").to_string_lossy().to_string())
+    };
+    let out_real = match prepare_dsn(cfg, &out_path, true) {
+        Ok(p) => p,
+        Err(e) => {
+            let reason = format!("output path {}: {}", out_path, e);
+            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+        }
+    };
+    let err_real = if join {
+        out_real.clone()
+    } else {
+        match prepare_dsn(cfg, &err_path, true) {
+            Ok(p) => p,
+            Err(e) => {
+                let reason = format!("error path {}: {}", err_path, e);
+                return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+            }
+        }
+    };
+
+    for (si, step) in job.steps.clone().iter().enumerate() {
+        let workdir = if step.working_dir.is_empty() {
+            "/work".to_string()
+        } else {
+            step.working_dir.clone()
+        };
+        // Deterministic name: unlike a captured `docker run -d` id it exists
+        // for ordinary jobs too, so every failure path can stop/rm the container.
+        let container_name = if cfg.runner == "docker" {
+            format!("jq_{}_{}_{}", job.seq, job.attempt, si)
+        } else {
+            String::new()
+        };
+        let mut mounts: Vec<(PathBuf, String, bool)> = Vec::new();
+        for d in step.inputs.iter().chain(step.outputs.iter()) {
+            let write = d.disp.map(|x| x.writable()).unwrap_or(false);
+            let real = match prepare_dsn(cfg, &d.dsn, write) {
+                Ok(p) => p,
+                Err(e) => {
+                    let reason = format!("step {} dsn {}: {}", step.name, d.dsn, e);
+                    return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+                }
+            };
+            mounts.push((real, d.dsn.clone(), !write));
+        }
+        let mut env = job.environment.clone();
+        let argv: Vec<String>;
+        let mut command: Command;
+        // A non-detached job that asks for both -i and -t needs a pty on the
+        // docker CLI's stdin; see open_pty().
+        let mut needs_pty = false;
+        // Raw `docker run` options from the definition, emitted verbatim just
+        // before the image.
+        let mut run_options: Vec<String> = Vec::new();
+        // A run line that names the image is a complete `docker run`
+        // invocation: the definition owns the entrypoint and the container
+        // user, exactly as docker interprets the line. jobque still adds its
+        // tracking flags, mounts, labels and hardened cap/security defaults.
+        let mut definition_owns_identity = false;
+        if cfg.runner == "docker" {
+            let mut a = vec!["run".to_string()];
+            // The definition's raw docker run line is passed through as
+            // written and placed last, immediately before the image. Docker
+            // Docker keeps the last occurrence of a repeated flag, so an option
+            // the definition spells out wins over jobque's default for the same
+            // flag (network, pull, resources, --user, --entrypoint, -w, ...).
+            // Only --rm, --name and the tracking labels are re-asserted after
+            // it, because jobque's cleanup and attach tracking depend on its
+            // own container name and on the jobque.* labels.
+            if let Some(run) = &step.run {
+                let parsed = docker_run::parse(run)
+                    .map_err(|e| format!("step {}: invalid run: {}", step.name, e))?;
+                needs_pty = parsed.interactive && parsed.tty && !job.service;
+                definition_owns_identity = parsed.image.is_some();
+                run_options = parsed.options;
+            }
+            for volume in &step.volumes {
+                // Re-validate at execution: the DB row is not a trusted
+                // source once it has been written.
+                let volume = docker_run::parse_volume(volume)
+                    .map_err(|e| format!("step {}: invalid volumes entry: {}", step.name, e))?;
+                a.push("-v".into());
+                a.push(volume);
+            }
+            if job.service {
+                a.push("-d".into());
+            }
+            a.extend([
+                "--rm".into(),
+                "--name".into(),
+                container_name.clone(),
+                "--network".into(),
+                step.network.as_docker().into(),
+                "--pull".into(),
+                step.pull_policy.as_docker().into(),
+            ]);
+            // Image profile: keep jobque's hardened defaults unless the
+            // operator explicitly approved an exception for this image, or
+            // the definition wrote a complete docker run line. In that case
+            // the line is a plain `docker run`: no profile entrypoint/user/
+            // env and none of jobque's sandbox flags (--cap-drop,
+            // --security-opt, --user). This matters for images whose own
+            // entrypoint needs the capabilities docker gives by default (the
+            // hermes s6 bootstrap chowns /opt/data, which fails under
+            // --cap-drop ALL). jobque still adds its tracking flags, labels,
+            // mounts, network/pull and resource limits.
+            let profile = profile_for_step(
+                &cfg.policy,
+                &step.image,
+                definition_owns_identity,
+            );
+            a.extend(entrypoint_args(profile));
+            if !definition_owns_identity {
+                a.extend(docker_security_args(profile, Some((uid, gid))));
+            }
+            a.extend(["-v".into(), format!("{}:{}", sd.display(), workdir)]);
+            // Mandatory resource limits, with conservative defaults and
+            // overrides from the step's `resources` block.
+            let cpus = if step.resources.cpu > 0 {
+                step.resources.cpu
+            } else {
+                1
+            };
+            let mem_bytes = parse_memory(&step.resources.memory).unwrap_or(0);
+            let mem_mb = if mem_bytes > 0 {
+                (mem_bytes / (1024 * 1024)).max(1)
+            } else {
+                512
+            };
+            let mem = format!("{}m", mem_mb);
+            a.extend([
+                "--cpus".into(),
+                cpus.to_string(),
+                "--memory".into(),
+                mem.clone(),
+                "--memory-swap".into(),
+                mem,
+                "--pids-limit".into(),
+                "256".into(),
+                "--storage-opt".into(),
+                "size=512m".into(),
+                "--label".into(),
+                format!("jobque.job_id={}", job.job_id),
+                "--label".into(),
+                format!("jobque.attempt={}", job.attempt),
+            ]);
+            for (real, logical, ro) in &mounts {
+                a.push("-v".into());
+                a.push(format!(
+                    "{}:{}:{}",
+                    real.display(),
+                    logical,
+                    if *ro { "ro" } else { "rw" }
+                ));
+            }
+            a.push("-v".into());
+            a.push(format!("{}:{}:rw", out_real.display(), out_path));
+            if !join {
+                a.push("-v".into());
+                a.push(format!("{}:{}:rw", err_real.display(), err_path));
+            }
+            for (k, v) in &env {
+                a.push("-e".into());
+                a.push(format!("{}={}", k, v));
+            }
+            if let Some(p) = profile {
+                for (k, v) in &p.env {
+                    if !env.iter().any(|(ek, _)| ek == k) {
+                        a.push("-e".into());
+                        a.push(format!("{}={}", k, v));
+                    }
+                }
+            }
+            for p in &step.ports {
+                a.push("-p".into());
+                a.push(p.canonical());
+            }
+            a.push("-w".into());
+            a.push(workdir.clone());
+            // Definition options last so their explicit values win over
+            // jobque's defaults, then the flags jobque must control: the
+            // container name and the tracking labels (a definition cannot
+            // spoof jobque.job_id/jobque.attempt even if a future option path
+            // slips past the validator).
+            a.extend(run_options);
+            a.extend([
+                "--rm".into(),
+                "--name".into(),
+                container_name.clone(),
+                "--label".into(),
+                format!("jobque.job_id={}", job.job_id),
+                "--label".into(),
+                format!("jobque.attempt={}", job.attempt),
+            ]);
+            a.push(step.image.clone());
+            a.extend(step.command.clone());
+            argv = a.clone();
+            command = Command::new(&cfg.docker);
+            command.args(&a);
+        } else if step.run.is_some() || !step.volumes.is_empty() {
+            // The local runner has no container: named volumes and -i/-t have
+            // no meaning here, and silently ignoring them would change what
+            // the job does.
+            return Err(format!(
+                "step {}: the run and volumes fields are only supported by the docker runner (JOBQUE_RUNNER=docker)",
+                step.name
+            ));
+        } else {
+            // Local test runner: execute the command directly in the scratch dir.
+            env.insert(
+                "JOBQUE_OUTPUT_PATH".into(),
+                out_real.to_string_lossy().to_string(),
+            );
+            env.insert(
+                "JOBQUE_ERROR_PATH".into(),
+                err_real.to_string_lossy().to_string(),
+            );
+            let mut it = step.command.iter();
+            let prog = it
+                .next()
+                .cloned()
+                .ok_or_else(|| "empty command".to_string())?;
+            argv = vec![prog.clone()];
+            command = Command::new(prog);
+            command.args(it);
+            command.current_dir(&sd);
+            command.envs(&env);
+        }
+        let _ = argv; // available for diagnostics
+        if cfg.runner == "docker" && job.service {
+            command.stdout(Stdio::piped()); // capture `docker run -d` container id
+        } else {
+            command.stdout(Stdio::from(open_log(&out_real.to_string_lossy())?));
+        }
+        if join {
+            // stderr reuses the same file handle by opening a second append fd.
+            command.stderr(Stdio::from(open_log(&out_real.to_string_lossy())?));
+        } else {
+            command.stderr(Stdio::from(open_log(&err_real.to_string_lossy())?));
+        }
+        // The docker CLI rejects `docker run -it` unless its own stdin is a
+        // terminal, so a queued (non-service) job with both flags gets a pty.
+        // `_pty_master` stays open until this step finishes: no writer means
+        // the container's stdin is open but idle, which is what -i requests.
+        let mut _pty_master: Option<File> = None;
+        if needs_pty {
+            match open_pty() {
+                Ok((master, slave)) => {
+                    command.stdin(Stdio::from(slave));
+                    _pty_master = Some(master);
+                }
+                Err(e) => {
+                    cleanup_container(cfg, "", &container_name);
+                    return fail(
+                        db,
+                        cfg,
+                        &job,
+                        Outcome::Permanent,
+                        &format!("step {}: pty for -it: {}", step.name, e),
+                        1,
+                    );
+                }
+            }
+        }
+
+        let mut child = Some(match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_container(cfg, "", &container_name);
+                return Err(format!("spawn step {}: {}", si, e));
+            }
+        });
+        let mut child_id = String::new();
+        if cfg.runner == "docker" && job.service {
+            let out = child
+                .take()
+                .unwrap()
+                .wait_with_output()
+                .map_err(|e| e.to_string())?;
+            child_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).to_string();
+                cleanup_container(cfg, "", &container_name);
+                return fail(
+                    db,
+                    cfg,
+                    &job,
+                    Outcome::Permanent,
+                    &format!("docker run failed: {}", err.trim()),
+                    -1,
+                );
+            }
+            set_fields(db, job_id, &[("container_id", child_id.clone())]);
+        }
+
+        let started = Instant::now();
+        let mut last_lease = Instant::now();
+        let mut paused = false;
+        let success: bool = loop {
+            std::thread::sleep(Duration::from_millis(cfg.poll_ms.max(10)));
+            let st = state(db, job_id).unwrap_or(JobState::A);
+            if st == JobState::S && !paused {
+                let _ = container_pause(cfg, &child_id);
+                paused = true;
+            } else if st != JobState::S && paused {
+                let _ = container_unpause(cfg, &child_id);
+                paused = false;
+            }
+            if matches!(st, JobState::A | JobState::C | JobState::E | JobState::T) {
+                cleanup_container(cfg, &child_id, &container_name);
+                if let Some(c) = child.as_mut() {
+                    let _ = c.kill();
+                }
+                return Ok(());
+            }
+            if let Some(timeout) = job.timeout_seconds {
+                if timeout > 0 && started.elapsed().as_secs() as i64 >= timeout {
+                    cleanup_container(cfg, &child_id, &container_name);
+                    if let Some(c) = child.as_mut() {
+                        let _ = c.kill();
+                    }
+                    return fail(db, cfg, &job, Outcome::Transient, "timeout exceeded", -1);
+                }
+            }
+            if !paused {
+                if let Some(lease) = job.lease_expires_at.as_deref().and_then(iso_to) {
+                    if epoch_now() > lease {
+                        cleanup_container(cfg, &child_id, &container_name);
+                        if let Some(c) = child.as_mut() {
+                            let _ = c.kill();
+                        }
+                        return fail(db, cfg, &job, Outcome::Transient, "lease expired", -1);
+                    }
+                }
+            }
+            if job.service
+                && !child_id.is_empty()
+                && last_lease.elapsed().as_secs() >= SERVICE_LEASE_SECONDS as u64
+            {
+                let lease = iso_from(epoch_now() + LEASE_SECONDS);
+                set_fields(db, job_id, &[("lease_expires_at", lease.clone())]);
+                // The loop below checks job.lease_expires_at, so the in-memory
+                // lease must advance with the refreshed DB row or the refresh
+                // would have no effect and the 120s limit would still fire.
+                job.lease_expires_at = Some(lease);
+                last_lease = Instant::now();
+            }
+            // A service that exits (even with status 0) is no longer serving:
+            // restart it through the normal transient retry path
+            if let Some(c) = child.as_mut() {
+                match c.try_wait() {
+                    Ok(Some(s)) => {
+                        if job.service {
+                            cleanup_container(cfg, &child_id, &container_name);
+                            return fail(
+                                db,
+                                cfg,
+                                &job,
+                                Outcome::Transient,
+                                "service container exited unexpectedly",
+                                -1,
+                            );
+                        }
+                        break s.success();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let r = format!("wait: {}", e);
+                        cleanup_container(cfg, &child_id, &container_name);
+                        return fail(db, cfg, &job, classify(&r), &r, -1);
+                    }
+                }
+            } else if job.service && !child_id.is_empty() && !container_exists(cfg, &child_id) {
+                cleanup_container(cfg, &child_id, &container_name);
+                return fail(
+                    db,
+                    cfg,
+                    &job,
+                    Outcome::Transient,
+                    "service container exited unexpectedly",
+                    -1,
+                );
+            }
+        };
+        if !success {
+            let detail = std::fs::read_to_string(&err_real)
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Non-zero step exit is PERMANENT regardless of stderr contents.
+            let reason = if detail.is_empty() {
+                "non-zero exit".to_string()
+            } else {
+                detail
+            };
+            cleanup_container(cfg, &child_id, &container_name);
+            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+        }
+    }
+    succeed(db, cfg, &job);
+    Ok(())
+}
+
+/// Startup recovery: orphan containers, suspended jobs and stale leases.
+pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
+    let jobs = db.list_jobs(None, None)?;
+    let now = epoch_now();
+    let rs: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| matches!(j.state, JobState::R | JobState::S))
+        .collect();
+    let rs_ids: HashSet<String> = rs.iter().map(|j| j.job_id.clone()).collect();
+
+    // 1. Stop orphan containers: ours by label, but not tied to an R/S job.
+    if cfg.runner == "docker" {
+        if let Ok(out) = Command::new(&cfg.docker)
+            .args(["ps", "-aq", "--filter", "label=jobque.job_id"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for cid in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                let label = Command::new(&cfg.docker)
+                    .args([
+                        "inspect",
+                        "--format",
+                        "{{index .Config.Labels \"jobque.job_id\"}}",
+                        "--",
+                        cid,
+                    ])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if !rs_ids.contains(&label) {
+                    let _ = container_stop(cfg, cid);
+                }
+            }
+        }
+    }
+
+    // 2. S jobs: resume (container present) or requeue without consuming a retry.
+    for j in &rs {
+        if j.state != JobState::S {
+            continue;
+        }
+        let id = j.container_id.clone().unwrap_or_default();
+        if !id.is_empty() && container_exists(cfg, &id) {
+            let _ = container_unpause(cfg, &id);
+            let delay = j
+                .suspended_at
+                .as_deref()
+                .and_then(iso_to)
+                .map(|t| (now - t).max(0))
+                .unwrap_or(0);
+            let shift = |v: Option<String>| v.and_then(|s| iso_to(&s)).map(|t| iso_from(t + delay));
+            let mut f: Vec<(&str, String)> =
+                vec![("state", "R".into()), ("suspended_at", "".into())];
+            if let Some(v) = shift(j.lease_expires_at.clone()) {
+                f.push(("lease_expires_at", v));
+            }
+            if let Some(v) = shift(j.started_at.clone()) {
+                f.push(("started_at", v));
+            }
+            db.set_fields(&j.job_id, &f)?;
+        } else {
+            // No container: restart from the beginning with a fresh queued_at
+            // and lease, without consuming a retry
+            let qat = iso_now();
+            db.set_fields(
+                &j.job_id,
+                &[
+                    ("state", "Q".into()),
+                    ("attempt", (j.attempt + 1).to_string()),
+                    ("queued_at", qat),
+                    ("container_id", "".into()),
+                    ("lease_expires_at", "".into()),
+                    ("suspended_at", "".into()),
+                ],
+            )?;
+            audit(
+                db,
+                "transition",
+                &j.job_id,
+                "{\"from\":\"S\",\"to\":\"Q\",\"reason\":\"container gone; retry free\"}",
+            );
+        }
+    }
+
+    // 3. Stale leases in R: stop the container then take the transient path.
+    for j in &rs {
+        if j.state != JobState::R {
+            continue;
+        }
+        let expired = j
+            .lease_expires_at
+            .as_deref()
+            .and_then(iso_to)
+            .map(|t| t <= now)
+            .unwrap_or(false);
+        if expired {
+            let id = j.container_id.clone().unwrap_or_default();
+            if !id.is_empty() {
+                let _ = container_stop(cfg, &id);
+            }
+            fail(db, cfg, j, Outcome::Transient, "stale lease on restart", -1)?;
+        }
+    }
+
+    // 3.5 A running service has no monitor thread after a daemon restart:
+    // stop its container and requeue so a fresh worker re-publishes it.
+    for j in &rs {
+        if j.state != JobState::R || !j.service {
+            continue;
+        }
+        // Step 3 may already have moved this job out of R.
+        if db
+            .get_job(&j.job_id)?
+            .map(|x| x.state)
+            .unwrap_or(JobState::A)
+            != JobState::R
+        {
+            continue;
+        }
+        let id = j.container_id.clone().unwrap_or_default();
+        if !id.is_empty() {
+            let _ = container_stop(cfg, &id);
+        }
+        db.set_fields(
+            &j.job_id,
+            &[
+                ("state", "Q".into()),
+                ("attempt", (j.attempt + 1).to_string()),
+                ("queued_at", iso_now()),
+                ("container_id", "".into()),
+                ("lease_expires_at", "".into()),
+                ("suspended_at", "".into()),
+            ],
+        )?;
+        audit(
+            db,
+            "transition",
+            &j.job_id,
+            "{\"from\":\"R\",\"to\":\"Q\",\"reason\":\"service restarted after daemon restart\"}",
+        );
+    }
+
+    // 4. Retry states left by a previous process go back to Q.
+    for j in &jobs {
+        if matches!(j.state, JobState::E | JobState::T) {
+            db.set_fields(
+                &j.job_id,
+                &[("state", "Q".into()), ("queued_at", iso_now())],
+            )?;
+        }
+    }
+
+    // 5. Orphan scratch: keep only S jobs whose container may still resume.
+    if let Ok(rd) = std::fs::read_dir(scratch_root(cfg)) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            let keep = rs.iter().any(|j| {
+                j.state == JobState::S
+                    && j.job_id == id
+                    && j.container_id
+                        .as_deref()
+                        .map(|c| !c.is_empty() && container_exists(cfg, c))
+                        .unwrap_or(false)
+            });
+            if !keep {
+                remove_scratch(cfg, &id, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pause/resume support used by the UDS handler.
+pub fn set_suspended(db: &Db, cfg: &RunnerConfig, job_id: &str, suspend: bool) -> Result<()> {
+    let j = db.get_job(job_id)?.ok_or_else(|| "no job".to_string())?;
+    let id = j.container_id.clone().unwrap_or_default();
+    if suspend {
+        container_pause(cfg, &id)?;
+        db.set_fields(
+            job_id,
+            &[("state", "S".into()), ("suspended_at", iso_now())],
+        )?;
+    } else {
+        container_unpause(cfg, &id)?;
+        let delay = j
+            .suspended_at
+            .as_deref()
+            .and_then(iso_to)
+            .map(|t| (epoch_now() - t).max(0))
+            .unwrap_or(0);
+        let mut f: Vec<(&str, String)> = vec![("state", "R".into()), ("suspended_at", "".into())];
+        if let Some(v) = j
+            .lease_expires_at
+            .as_deref()
+            .and_then(iso_to)
+            .map(|t| iso_from(t + delay))
+        {
+            f.push(("lease_expires_at", v));
+        }
+        db.set_fields(job_id, &f)?;
+    }
+    db.audit(
+        "user",
+        if suspend { "suspend" } else { "resume" },
+        "jobs",
+        job_id,
+        "{}",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "jobque-exec-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn pty_pair_gives_both_ends_a_terminal() {
+        use std::os::fd::AsRawFd;
+        let (master, slave) = open_pty().expect("open pty");
+        unsafe {
+            assert_eq!(libc::isatty(master.as_raw_fd()), 1, "master must be a tty");
+            assert_eq!(libc::isatty(slave.as_raw_fd()), 1, "slave must be a tty");
+        }
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+        assert_eq!(rc, 0, "window size must be queryable");
+        assert_eq!((ws.ws_row, ws.ws_col), (24, 80));
+    }
+
+    #[test]
+    fn execution_time_dsn_checks_and_modes() {
+        let root = temp_root("root");
+        let outside = temp_root("outside");
+        let mut cfg = RunnerConfig::new(&root.to_string_lossy());
+        cfg.allowed_root = root.to_string_lossy().to_string();
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // A symlink component under the allowed root is refused even when the
+        // lexical path is inside the root.
+        let bad = prepare_dsn(&cfg, "escape/secret", true);
+        assert!(
+            bad.is_err(),
+            "symlink component must be rejected at execution time"
+        );
+
+        let real = prepare_dsn(&cfg, "data/out.log", true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let sd = prepare_scratch(&cfg, "test-job", 1).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sd).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let log = sd.join("stdout.log");
+        let f = open_log(&log.to_string_lossy()).unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+}
+
+#[cfg(test)]
+mod security_args_tests {
+    use super::*;
+    use crate::policy::ImageProfile;
+
+    fn names(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn default_args_keep_hardening() {
+        let a = docker_security_args(None, Some((1000, 1000)));
+        assert_eq!(
+            names(&a),
+            [
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "1000:1000"
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_run_line_gets_hardened_caps_without_a_forced_user() {
+        // A definition that wrote a complete docker run line keeps docker's
+        // own container user (the image default); jobque still drops caps and
+        // sets no-new-privileges.
+        let a = docker_security_args(None, None);
+        assert_eq!(names(&a), ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
+    }
+
+    #[test]
+    fn raw_run_line_skips_the_image_profile() {
+        use crate::policy::SecurityPolicy;
+        let policy = SecurityPolicy::default();
+        let image = "nousresearch/hermes-agent:latest";
+        // Options-only run lines keep the operator profile (hermes CLI shim).
+        let prof = profile_for_step(&policy, image, false).expect("profile applies");
+        assert_eq!(prof.entrypoint.as_deref(), Some("/opt/hermes/bin/hermes"));
+        // A complete docker run line uses the image's own entrypoint/user, as
+        // a plain `docker run` does.
+        assert!(profile_for_step(&policy, image, true).is_none());
+    }
+
+    #[test]
+    fn profile_can_opt_out_and_set_user() {
+        let p = ImageProfile {
+            user: Some("10000:10000".into()),
+            cap_drop: false,
+            no_new_privileges: false,
+            ..ImageProfile::default()
+        };
+        let a = docker_security_args(Some(&p), Some((1000, 1000)));
+        assert_eq!(names(&a), ["--user", "10000:10000"]);
+    }
+
+    #[test]
+    fn profile_can_set_user_while_keeping_hardening() {
+        let p = ImageProfile {
+            user: Some("10000:10000".into()),
+            ..ImageProfile::default()
+        };
+        let a = docker_security_args(Some(&p), Some((1000, 1000)));
+        assert_eq!(
+            names(&a),
+            [
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "10000:10000"
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_user_and_hardened_defaults() {
+        let profile = ImageProfile {
+            user: Some("10000:10000".into()),
+            ..ImageProfile::default()
+        };
+        assert_eq!(names(&docker_security_args(Some(&profile), Some((1000, 1000)))), ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10000:10000"]);
+        assert_eq!(
+            names(&docker_security_args(None, Some((1234, 5678)))),
+            ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1234:5678"]
+        );
+    }
+
+    #[test]
+    fn profile_entrypoint_is_only_a_default() {
+        let profile = ImageProfile {
+            entrypoint: Some("/opt/hermes/bin/hermes".into()),
+            ..ImageProfile::default()
+        };
+        // A definition's own --entrypoint is passed through in the raw run
+        // line after this argument, so docker's last-one-wins gives it the
+        // final say (proved end to end in tests/e2e_docker.sh).
+        assert_eq!(
+            entrypoint_args(Some(&profile)),
+            vec![
+                "--entrypoint".to_string(),
+                "/opt/hermes/bin/hermes".to_string()
+            ]
+        );
+        assert!(entrypoint_args(None).is_empty());
+    }
+}

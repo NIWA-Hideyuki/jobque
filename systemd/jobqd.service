@@ -1,0 +1,22 @@
+[Unit]
+Description=jobqd - jobque scheduler/worker (Rust port)
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=@PREFIX@/.local/bin/jobqd \
+  --db @DB_PATH@ \
+  --socket @SOCKET_PATH@ \
+  --allowed-root @ALLOWED_ROOT@ \
+  --catalog-dir @CATALOG_DIR@ \
+  --poll-interval 1 \
+  --busy-timeout 5000
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=360
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

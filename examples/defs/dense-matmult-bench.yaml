@@ -1,0 +1,20 @@
+apiVersion: jobque/v1
+kind: Job
+metadata:
+  name: dense-matmult-bench
+spec:
+  class: batch
+  timeoutSeconds: 1800
+  retryLimit: 2
+  steps:
+    - name: multiply
+      # 追加イメージ不要。ローカルに存在する python:3.12-alpine で実行する
+      image: python:3.12-alpine
+      command: ["python3", "-c", "import time\nn=256\nrepeat=3\ndef matmul(A,B):\n    return [[sum(A[i][k]*B[k][j] for k in range(n)) for j in range(n)] for i in range(n)]\nA=[[float((i+j)%7) for j in range(n)] for i in range(n)]\nB=[[float((i-j)%5) for j in range(n)] for i in range(n)]\nt=time.time()\nfor _ in range(repeat):\n    C=matmul(A,B)\nelapsed=time.time()-t\nf=open('/data/numerics/matmul_timing.csv','w')\nprint('n,repeat,seconds',file=f)\nprint(str(n)+','+str(repeat)+','+str(round(elapsed,3)),file=f)\nf.close()\nprint('matmul done in',round(elapsed,3),'s')"]
+      resources:
+        cpu: 8
+        memory: 16Gi
+      outputs:
+        - name: timing
+          dsn: /data/numerics/matmul_timing.csv
+          disp: NEW

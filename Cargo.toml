@@ -1,0 +1,40 @@
+[package]
+name = "jobque"
+version = "0.13.6"
+edition = "2021"
+description = "jobque job queue system, Rust port"
+license = "Apache-2.0"
+
+[lib]
+name = "jobque_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jqinit"
+path = "src/bin/jqinit.rs"
+
+[[bin]]
+name = "jobqd"
+path = "src/bin/jobqd.rs"
+
+[[bin]]
+name = "jobqtop"
+path = "src/bin/jobqtop.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+sha2 = "0.10"
+signal-hook = "0.3"
+libc = "0.2"
+parking_lot = "0.12"
+
+[profile.release]
+opt-level = 2
+strip = true

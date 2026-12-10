@@ -1,0 +1,26 @@
+apiVersion: jobque/v1
+kind: Job
+metadata:
+  name: mc-pi-estimate
+spec:
+  class: batch
+  timeoutSeconds: 600
+  retryLimit: 2
+  steps:
+    - name: estimate
+      # 追加イメージ／スクリプト不要。ローカルに存在する python:3.12-alpine を使う
+      image: python:3.12-alpine
+      command: ["python3", "-c", 'import os,random; i=int(os.environ["JOBQUE_ARRAY_INDEX"]); n=int(os.environ["JOBQUE_ARRAY_SIZE"]); random.seed(i); m=1000000; h=sum(1 for _ in range(m) if random.random()**2+random.random()**2<=1.0); open("/data/numerics/pi_results.csv","a").write("%d,%d,%.6f\n"%(i,n,4.0*h/m))']
+      resources:
+        cpu: 2
+        memory: 2Gi
+      outputs:
+        - name: results
+          dsn: /data/numerics/pi_results.csv   # 全タスクが共有。短い行を O_APPEND で追記する
+          disp: MOD
+  array:
+    count: 20
+    start: 1
+    step: 1
+    maxConcurrent: 8
+    onFailure: continue

@@ -1,0 +1,441 @@
+//! Integration tests against a real SQLite store (no mocks).
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jobque_core::catalog;
+use jobque_core::db::Db;
+use jobque_core::exec::{self, RunnerConfig};
+use jobque_core::model::*;
+use jobque_core::sched::{self, Scheduler};
+use jobque_core::submit::{self, SubmitOpts};
+use jobque_core::util::iso_now;
+use jobque_core::yaml;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn db() -> Db {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let p = format!("/tmp/jobque-test-{}-{}.db", std::process::id(), stamp + n as u128);
+    let _ = std::fs::remove_file(&p);
+    let d = Db::open(&p, 5000).unwrap();
+    d.init_schema().unwrap();
+    d
+}
+
+/// Per-test allowed root. Tests run in parallel and job ids repeat across
+/// stores; sharing `temp_dir()` made scratch removal race (the scratch path is
+/// `<root>/.jobque/scratch/<job_id>`).
+fn unique_root() -> String {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let p = std::env::temp_dir().join(format!("jobque-root-{}-{}", std::process::id(), stamp + n as u128));
+    std::fs::create_dir_all(&p).unwrap();
+    p.to_string_lossy().to_string()
+}
+
+fn spec(text: &str) -> JobSpec { yaml::parse_definition(text, None, None).unwrap() }
+
+fn submit(db: &Db, s: &JobSpec) -> Vec<String> {
+    submit::submit_spec(db, s, &SubmitOpts { actor: "test", ..Default::default() }).unwrap()
+}
+
+#[test]
+fn array_expands_into_independent_tasks() {
+    let d = db();
+    let s = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: array-job }
+spec:
+  class: batch
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/echo", "hi"]
+  array:
+    count: 3
+    start: 10
+    step: 2
+"#);
+    let ids = submit(&d, &s);
+    assert_eq!(ids.len(), 3);
+    let jobs: Vec<Job> = ids.iter().map(|id| d.get_job(id).unwrap().unwrap()).collect();
+    let arr = jobs[0].array_id.clone().unwrap();
+    assert!(jobs.iter().all(|j| j.array_id.as_deref() == Some(arr.as_str())));
+    assert_eq!(jobs.iter().map(|j| j.array_index.unwrap()).collect::<Vec<_>>(), vec![10, 12, 14]);
+    assert_eq!(jobs[0].environment.get("JOBQUE_ARRAY_SIZE").unwrap(), "3");
+    assert_eq!(jobs[2].environment.get("JOBQUE_ARRAY_INDEX").unwrap(), "14");
+    assert!(jobs.iter().all(|j| j.job_name.contains('[')));
+}
+
+#[test]
+fn weighted_round_robin_respects_class_weights() {
+    let d = db();
+    let base = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: wrr }
+spec:
+  class: CLSS
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/true"]
+"#;
+    for cls in ["urgent", "urgent", "urgent", "batch"] {
+        submit(&d, &spec(&base.replace("CLSS", cls)));
+    }
+    for cls in ["batch", "urgent"] {
+        let mut q = d.list_queues().unwrap().into_iter().find(|q| q.class == cls).unwrap();
+        q.max_concurrent = 10;
+        d.set_queue(&q).unwrap();
+    }
+    let mut sched = Scheduler { cursor: 1, ..Default::default() }; // start at urgent (weight 3)
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        match sched::dequeue_one(&d, &mut sched).unwrap() {
+            Some(j) => order.push(j.class),
+            None => break,
+        }
+    }
+    assert_eq!(order, vec!["urgent", "urgent", "urgent", "batch"], "WRR order: {:?}", order);
+}
+
+#[test]
+fn aging_increases_effective_priority() {
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: aged }
+spec:
+  class: batch
+  priority: 2
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/true"]
+"#));
+    let id = &ids[0];
+    d.set_fields(id, &[("queued_at", "2020-01-01T00:00:00Z".into())]).unwrap();
+    let e = sched::explain(&d, id).unwrap();
+    assert_eq!(e.aging, MAX_AGING);
+    assert_eq!(e.effective, 2 + MAX_AGING);
+    assert!(e.wait_seconds > 0);
+    assert!(e.reasons.is_empty());
+}
+
+#[test]
+fn transient_failure_retries_then_archives() {
+    // A non-zero step exit is PERMANENT: it goes straight to A with no retry
+    // and the attempt counter unchanged.
+    std::env::set_var("JOBQUE_RUNNER", "local");
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: fail-once }
+spec:
+  class: batch
+  retryLimit: 1
+  output: /tmp/jobque-retry.log
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/sh", "-c", "exit 7"]
+"#));
+    let id = &ids[0];
+    d.set_fields(id, &[("state", "R".into())]).unwrap();
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.allow_local = true; // local runner requires explicit opt-in
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A, "non-zero exit must archive immediately");
+    assert_eq!(j.attempt, 1, "permanent failure consumes no retry");
+    assert_ne!(j.exit_status.unwrap_or(0), 0);
+}
+
+#[test]
+fn transient_lease_failure_retries_then_archives() {
+    // Lease expiry is a transient failure: E -> T -> A, consuming one retry.
+    std::env::set_var("JOBQUE_RUNNER", "local");
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: lease-fail }
+spec:
+  class: batch
+  retryLimit: 1
+  output: /tmp/jobque-lease-retry.log
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 5"]
+"#));
+    let id = &ids[0];
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.allow_local = true; // local runner requires explicit opt-in
+    let past = "2020-01-01T00:00:00Z";
+
+    d.set_fields(id, &[("state", "R".into()), ("lease_expires_at", past.into())]).unwrap();
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::T, "expected retry state, got {}", j.state);
+    assert_eq!(j.attempt, 2, "retry increments attempt");
+
+    d.set_fields(id, &[("state", "R".into()), ("lease_expires_at", past.into())]).unwrap();
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A, "expected archive after retry, got {}", j.state);
+    assert_eq!(j.attempt, 2);
+    assert_eq!(j.exit_status, Some(-1));
+}
+
+#[test]
+fn periodic_schedule_fires_a_job() {
+    let d = db();
+    let td = std::env::temp_dir().join(format!("jqcat-{}-{}", std::process::id(), SEQ.load(Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let dir = td.to_string_lossy().to_string();
+    let yaml_text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: periodic }
+spec:
+  class: batch
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/echo", "tick"]
+  schedule:
+    enabled: true
+    freq: daily
+    time: "03:17"
+"#;
+    catalog::save_definition(&d, &dir, "periodic", yaml_text, None).unwrap();
+    assert!(d.get_schedule("periodic").unwrap().is_some());
+    // Force the next run into the past.
+    d.exec("UPDATE schedules SET next_run_at='2020-01-01T00:00:00Z' WHERE def_id='periodic'").unwrap();
+    catalog::periodic_scan(&d, &dir, "/tmp").unwrap();
+    let jobs = d.list_jobs(None, None).unwrap();
+    assert_eq!(jobs.len(), 1, "expected one scheduled job");
+    assert_eq!(jobs[0].trigger, Trigger::Schedule);
+    assert_eq!(jobs[0].definition_id.as_deref(), Some("periodic"));
+    assert_eq!(jobs[0].schedule_run, Some(1));
+    let s = d.get_schedule("periodic").unwrap().unwrap();
+    assert_eq!(s.fired_count, 1);
+    assert_eq!(s.run_count, 1);
+    assert!(s.next_run_at > iso_now());
+    let _ = std::fs::remove_dir_all(td);
+}
+
+#[test]
+fn validation_rejects_bad_definitions() {
+    assert!(yaml::parse_definition("apiVersion: nope\nkind: Job\nspec: {}", None, None).is_err());
+    assert!(yaml::parse_definition("apiVersion: jobque/v1\nkind: Job\nspec:\n  class: nonexistent\n  steps:\n    - name: x\n      image: alpine\n      command: [\"/bin/true\"]\n", Some(&db()), None).is_err());
+}
+
+const VALID_BASE: &str = r#"apiVersion: jobque/v1
+kind: Job
+metadata: { name: v }
+spec:
+  class: batch
+  steps:
+    - name: s
+      image: alpine
+      command: ["/bin/true"]
+"#;
+
+#[test]
+fn validation_edge_rules() {
+    // .jobque is rejected as a substring even without an allowed-root.
+    let bad_out = VALID_BASE.replace("  class: batch\n", "  class: batch\n  output: /tmp/x.jobque/y\n");
+    assert_eq!(yaml::parse_definition(&bad_out, None, None).unwrap_err().path, "spec.output");
+    let bad_dsn = VALID_BASE.replace("      image: alpine\n",
+        "      image: alpine\n      inputs:\n        - name: i\n          dsn: /tmp/foo.jobque/bar\n");
+    assert_eq!(yaml::parse_definition(&bad_dsn, None, None).unwrap_err().path, "spec.steps[0].inputs[0].dsn");
+
+    // resources.memory must be parseable.
+    let bad_mem = VALID_BASE.replace("      image: alpine\n",
+        "      image: alpine\n      resources:\n        memory: nonsense\n");
+    assert_eq!(yaml::parse_definition(&bad_mem, None, None).unwrap_err().path, "spec.steps[0].resources.memory");
+    let good_mem = VALID_BASE.replace("      image: alpine\n",
+        "      image: alpine\n      resources:\n        memory: 512Mi\n");
+    assert!(yaml::parse_definition(&good_mem, None, None).is_ok());
+
+    // schedule startOn must not follow endOn.
+    let bad_range = VALID_BASE.replace("  steps:\n",
+        "  schedule:\n    freq: daily\n    time: \"01:00\"\n    startOn: 2026-03-01\n    endOn: 2026-02-01\n  steps:\n");
+    assert_eq!(yaml::parse_definition(&bad_range, None, None).unwrap_err().path, "spec.schedule.startOn");
+
+    // array.maxConcurrent = 0 means unbounded; start must be >= 0.
+    let zero_conc = VALID_BASE.replace("  steps:\n",
+        "  array:\n    count: 2\n    maxConcurrent: 0\n  steps:\n");
+    assert!(yaml::parse_definition(&zero_conc, None, None).is_ok());
+    let neg_start = VALID_BASE.replace("  steps:\n", "  array:\n    count: 2\n    start: -1\n  steps:\n");
+    assert_eq!(yaml::parse_definition(&neg_start, None, None).unwrap_err().path, "spec.array.start");
+
+    // Fully joined path normalization: leaving and re-entering the root is OK.
+    let reenter = VALID_BASE.replace("      image: alpine\n",
+        "      image: alpine\n      inputs:\n        - name: i\n          dsn: ../tmp/data\n");
+    assert!(yaml::parse_definition(&reenter, None, Some("/tmp")).is_ok());
+    let escape = VALID_BASE.replace("      image: alpine\n",
+        "      image: alpine\n      inputs:\n        - name: i\n          dsn: ../../etc/passwd\n");
+    assert!(yaml::parse_definition(&escape, None, Some("/tmp")).is_err());
+}
+
+#[test]
+fn array_fail_fast_holds_active_siblings() {
+    std::env::set_var("JOBQUE_RUNNER", "local");
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: ff }
+spec:
+  class: batch
+  steps:
+    - name: s
+      image: alpine
+      command: ["/bin/sh", "-c", "exit 3"]
+  array:
+    count: 3
+    onFailure: fail-fast
+"#));
+    assert_eq!(ids.len(), 3);
+    let arr = d.get_job(&ids[0]).unwrap().unwrap().array_id.unwrap();
+    assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().environment.get("JOBQUE_ARRAY_ON_FAILURE").map(String::as_str), Some("fail-fast"));
+    d.set_fields(&ids[1], &[("state", "Q".into())]).unwrap();
+    d.set_fields(&ids[2], &[("state", "T".into())]).unwrap();
+    d.set_fields(&ids[0], &[("state", "R".into())]).unwrap();
+    let mut cfg = RunnerConfig::new(&unique_root());
+    cfg.allow_local = true; // local runner requires explicit opt-in
+    exec::run_job(&d, &ids[0], &cfg).unwrap();
+    for id in [&ids[1], &ids[2]] {
+        let j = d.get_job(id).unwrap().unwrap();
+        assert_eq!(j.state, JobState::H, "sibling should be held");
+        assert_eq!(j.hold_types, vec!["USER".to_string()]);
+    }
+    let rows = d.audit_rows(None, None, None).unwrap();
+    assert!(rows.iter().any(|r| r.action == "array_failfast" && r.target_id == arr));
+}
+
+#[test]
+fn rerun_failed_indices_excludes_null_exit_status() {
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: arr }
+spec:
+  class: batch
+  steps:
+    - name: s
+      image: alpine
+      command: ["/bin/true"]
+  array:
+    count: 2
+"#));
+    let arr = d.get_job(&ids[0]).unwrap().unwrap().array_id.unwrap();
+    d.set_fields(&ids[0], &[("state", "A".into()), ("exit_status", "9".into())]).unwrap();
+    d.set_fields(&ids[1], &[("state", "A".into())]).unwrap(); // exit_status stays NULL
+    let n = submit::rerun_failed_indices(&d, &arr, "test").unwrap();
+    assert_eq!(n, 1, "NULL exit_status must be excluded");
+    assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().state, JobState::Q);
+    assert_eq!(d.get_job(&ids[1]).unwrap().unwrap().state, JobState::A);
+}
+
+#[test]
+fn rescan_does_not_override_runtime_schedule_state() {
+    let d = db();
+    let td = std::env::temp_dir().join(format!("jqcat20-{}-{}", std::process::id(), SEQ.load(Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let dir = td.to_string_lossy().to_string();
+    let text = r#"apiVersion: jobque/v1
+kind: Job
+metadata: { name: sched }
+spec:
+  class: batch
+  steps:
+    - name: s
+      image: alpine
+      command: ["/bin/true"]
+  schedule:
+    enabled: false
+    freq: daily
+    time: "01:00"
+"#;
+    catalog::save_definition(&d, &dir, "sched", text, None).unwrap();
+    assert!(!d.get_schedule("sched").unwrap().unwrap().enabled);
+    catalog::toggle_schedule(&d, "sched").unwrap();
+    assert!(d.get_schedule("sched").unwrap().unwrap().enabled);
+    // Change the file so rescan actually reconciles the definition.
+    std::fs::write(format!("{}/sched.yaml", dir), format!("{}\n# touched\n", text)).unwrap();
+    catalog::rescan(&d, &dir, None).unwrap();
+    let s = d.get_schedule("sched").unwrap().unwrap();
+    assert!(s.enabled, "runtime resume must survive rescan");
+    assert_eq!(s.status, "active");
+    let _ = std::fs::remove_dir_all(td);
+}
+
+#[test]
+fn explain_reports_priority_and_wrr_reasons() {
+    let d = db();
+    let base = r#"apiVersion: jobque/v1
+kind: Job
+metadata: { name: e }
+spec:
+  class: CLS
+  priority: PRI
+  steps:
+    - name: s
+      image: alpine
+      command: ["/bin/true"]
+"#;
+    let low = submit(&d, &spec(&base.replace("CLS", "batch").replace("PRI", "0")))[0].clone();
+    submit(&d, &spec(&base.replace("CLS", "batch").replace("PRI", "9")));
+    d.meta_set("wrr_cursor", "1").unwrap(); // points to "urgent"
+    let e = sched::explain(&d, &low).unwrap();
+    assert!(e.reasons.iter().any(|r| r.contains("higher effective priority job") && r.contains("batch")));
+    assert!(e.reasons.iter().any(|r| r.contains("WRR cursor points to class urgent")));
+}
+
+#[test]
+fn timeline_view_and_atomic_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = db();
+    submit(&d, &spec(VALID_BASE));
+    {
+        let c = d.reader();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='v_job_timeline'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "v_job_timeline view missing");
+    }
+    let td = std::env::temp_dir().join(format!("jqbak-{}-{}", std::process::id(), SEQ.load(Ordering::SeqCst)));
+    let _ = std::fs::remove_file(&td);
+    let path = td.to_string_lossy().to_string();
+    d.backup(&path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let b = Db::open(&path, 1000).unwrap();
+    assert_eq!(b.count("jobs"), 1);
+    let _ = std::fs::remove_file(&td);
+}
+
+#[test]
+fn local_runner_requires_explicit_opt_in() {
+    let d = db();
+    let ids = submit(&d, &spec(VALID_BASE));
+    d.set_fields(&ids[0], &[("state", "R".into())]).unwrap();
+    let mut cfg = RunnerConfig::new(&std::env::temp_dir().to_string_lossy());
+    cfg.runner = "local".into();
+    cfg.allow_local = false;
+    let err = exec::run_job(&d, &ids[0], &cfg).unwrap_err();
+    assert!(err.contains("local runner disabled"), "unexpected error: {err}");
+    assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().state, JobState::R);
+}

@@ -1,0 +1,36 @@
+apiVersion: jobque/v1
+kind: Job
+metadata:
+  name: sparse-cg-gpu
+spec:
+  class: gpu                 # queues に登録済みであること（初期は batch のみ。F2 で追加）
+  timeoutSeconds: 1800
+  retryLimit: 1
+  steps:
+    - name: prepare
+      # 入力も definition 内で生成するので外部データ不要
+      image: python:3.12-alpine
+      command: ["python3", "-c", "n=32\nf=open('/data/matrices/spd.txt','w')\nfor i in range(n):\n    print(' '.join(('4.0' if i==j else ('-1.0' if abs(i-j)==1 else '0.0')) for j in range(n)),file=f)\nf.close()\nprint('spd matrix',n,'x',n,'written')"]
+      resources:
+        cpu: 1
+        memory: 256Mi
+      outputs:
+        - name: matrix
+          dsn: /data/matrices/spd.txt
+          disp: NEW
+    - name: solve
+      # CuPy 不要。ローカルに存在する python:3.12-alpine の純 Python CG 法
+      image: python:3.12-alpine
+      command: ["python3", "-c", "import json\nrows=[list(map(float,l.split())) for l in open('/data/matrices/spd.txt') if l.strip()]\nn=len(rows)\nb=[sum(rows[i]) for i in range(n)]\nx=[0.0]*n\nr=b[:]\np=r[:]\nrs=sum(v*v for v in r)\nit=0\nfor it in range(1,201):\n    Ap=[sum(rows[i][j]*p[j] for j in range(n)) for i in range(n)]\n    a=rs/sum(p[i]*Ap[i] for i in range(n))\n    x=[x[i]+a*p[i] for i in range(n)]\n    r=[r[i]-a*Ap[i] for i in range(n)]\n    nr=sum(v*v for v in r)\n    if nr<1e-12: break\n    beta=nr/rs\n    p=[r[i]+beta*p[i] for i in range(n)]\n    rs=nr\nf=open('/data/numerics/cg_residual.json','w')\nprint(json.dumps({'n':n,'iterations':it,'residual':nr}),file=f)\nf.close()\nprint('cg residual',nr,'iterations',it)"]
+      resources:
+        cpu: 4
+        memory: 8Gi
+        gpu: 1
+      inputs:
+        - name: matrix
+          dsn: /data/matrices/spd.txt
+          disp: SHR
+      outputs:
+        - name: residual
+          dsn: /data/numerics/cg_residual.json
+          disp: NEW
