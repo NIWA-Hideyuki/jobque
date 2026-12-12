@@ -1,13 +1,79 @@
 # jobque
 
-A single-host job queue for small research and engineering teams. jobque runs
-Docker containers as batch jobs or long-lived services, schedules them by class
-and priority, and lets you watch and control everything from an htop-style TUI.
+Japanese README: [README.md](README.md)
+
+A single-host job queue for small research and engineering teams, implemented
+in Rust. jobque runs Docker containers as batch jobs or long-lived services,
+schedules them by class and priority, and lets you watch and control everything
+from an htop-style TUI.
 
 It is deliberately **not** a DAG platform, a Kubernetes replacement, or a
 distributed cluster scheduler. The target is one Linux box (a workstation or a
 lab server) running jobs for roughly 1–20 people, with an auditable SQLite
 store and no external control plane.
+
+## Why jobque
+
+### One host, very little machinery
+The control plane is just three binaries (`jqinit`, `jobqd`, `jobqtop`) and
+SQLite. Production jobs run in Docker, but there is no external database, Redis
+broker, controller, or resident agent to operate. `make install` places the
+binaries in `~/.local/bin` and renders a systemd user unit, so a shared server
+can be productive quickly. On a machine without Docker, the explicitly enabled
+host-local runner lets you test the same definitions.
+
+### Built to recover, not just to run
+Jobs move through nine states with leases; transient failures retry with
+exponential backoff. On daemon restart jobque stops orphaned containers,
+reclaims stale leases, resumes interrupted jobs, and re-enqueues services.
+Backups are taken after a WAL checkpoint and include a SHA-256 sidecar for
+restore verification. The audit log keeps 90 days or up to one million rows by
+default.
+
+### Auditability and secure defaults
+jobque records submit, dispatch, retry, completion, kill, and notification
+events in `audit_log`; `history` exposes them, and F12 shows state transitions,
+log tails and endpoints. `jobqd` refuses to start as root by default. Container
+runs assembled by jobque use a non-root user, `--cap-drop ALL`, and
+no-new-privileges. The image allowlist, dangerous-docker-option deny list, and
+0600/0700 permissions for the DB, socket and token file are enabled by default.
+Secrets are stored only as file references: values never enter the DB,
+`jobs.steps`, or `audit_log`.
+
+### A TUI that shows what is happening
+`jobqtop` is an htop-style TUI with per-class slots, wait time, priority and
+state transitions on one screen. F12 shows log tails, endpoints and HTTP
+probes; a selected service can be attached full-screen. `explain` reports why a
+job is still waiting, and `--readonly` makes the TUI safe to share for
+observation. The same operations are available as CLI subcommands.
+
+### CI and team integration
+The HTTP API and Python SDK let CI or another system submit, inspect, cancel
+and rerun jobs. Bearer tokens carry `view`, `submit` or `admin` roles, so users
+with a different UID can work through the API. Terminal notifications go to a
+Slack-compatible webhook and/or email, so success and failure are visible
+outside the queue.
+
+### Features for a small team
+`dependsOn` / `after` dependencies, DSN templates (`{index}`, `{date}`,
+`{attempt}` and more), resume at the failed step, `steps[].secrets`, and
+per-owner running/active quotas are built in. Together with class-weighted WRR,
+configured quotas stop one person's large array from occupying the shared
+server indefinitely. Application-specific checkpoints remain the job
+definition's responsibility.
+
+### Distribution and license
+Static musl binaries (`make dist`) and a Docker image (`make docker-build`) are
+the supported distribution paths. jobque is Apache-2.0 licensed and ships
+Japanese and English documentation, including the implementation spec and
+operator guide.
+
+### Who it is for, and who it is not for
+It fits a research or engineering team of roughly 1–20 people running Docker
+jobs on one Linux server, teams that submit from CI while watching operations
+in a TUI, and teams that care about audit logs and backups. It is not intended
+for multi-node scale-out, complex branching DAGs, replacing Kubernetes,
+production use on Windows/macOS hosts, or SQLite on a network filesystem.
 
 ## What is in 0.14
 
