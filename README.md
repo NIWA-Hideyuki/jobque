@@ -4,10 +4,6 @@ English README: [README.en.md](README.en.md)
 
 jobque ジョブキューシステムの Rust 実装。設計と仕様は `docs/実装仕様.md` を参照。`jobque-core` ライブラリ + 3 バイナリで構成する。
 
-## 用語: DSN（Data Source Name）
-
-DSN（Data Source Name）は「データの置き場所」を表す論理パスで、データベースの接続文字列ではない。`inputs` / `outputs` の `dsn`、ジョブの `output` / `error` に書く。`--allowed-root` からの論理パスで、`/data/x` は `<allowed-root>/data/x` に解決され、コンテナ内でも同じ `/data/x` にマウントされる。`.jobque` は内部予約、`..` でのルート外脱出は拒否。データは DSN で渡すのが基本（`run` は通常の docker オプションを受け付けるが、ホスト bind mount・`--privileged`・`--network host` などは検証で拒否。`steps[].volumes` は名前付きボリューム専用）。`--allowed-root` には絶対パス（または `~` 展開済み）を渡してください。相対パスだと実行時解決がずれ、dsn を使うジョブは実行時に A で失敗します（R では残りません）。
-
 ## ビルド
 
 ```sh
@@ -42,6 +38,10 @@ Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で相�
 `jobs` に 6 列を追加した（`steps` JSON / 環境変数に埋め込まれていた情報を明示化）:
 `output_path`, `error_path`, `join_mode`, `service`, `resume_step`, `deps`。定期リトライの発効時刻は `execution_time` を
 `T` 状態のバックオフ締切として再利用する（スキーマ変更を増やさないため）。
+
+## 用語: DSN（Data Source Name）
+
+DSN（Data Source Name）は「データの置き場所」を表す論理パスで、データベースの接続文字列ではない。`inputs` / `outputs` の `dsn`、ジョブの `output` / `error` に書く。`--allowed-root` からの論理パスで、`/data/x` は `<allowed-root>/data/x` に解決され、コンテナ内でも同じ `/data/x` にマウントされる。`.jobque` は内部予約、`..` でのルート外脱出は拒否。データは DSN で渡すのが基本（`run` は通常の docker オプションを受け付けるが、ホスト bind mount・`--privileged`・`--network host` などは検証で拒否。`steps[].volumes` は名前付きボリューム専用）。`--allowed-root` には絶対パス（または `~` 展開済み）を渡してください。相対パスだと実行時解決がずれ、dsn を使うジョブは実行時に A で失敗します（R では残りません）。
 
 ## 0.14 の追加機能
 
