@@ -5,11 +5,11 @@
 | 文書名 | jobque 使用手引書 |
 | バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
-| 更新日 | 2026-12-10 |
+| 更新日 | 2026-12-12 |
 | ステータス | 現行（実装済み動作を記載） |
-| 対象 | 単一ホスト／単一 UID で稼働する jobque（Rust 実装） |
+| 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md` |
-| 改訂履歴 | 2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -152,8 +152,8 @@ jqinit --db ~/.local/state/jobque/jobque.db --busy-timeout 5000
 ```
 
 成功すると `initialized <path> (queues: 4)` を表示する。
-既存 DB に対しても冪等で、`jobs` の `output_path` / `error_path` / `join_mode` / `service`
-の 4 列を `ALTER TABLE` で追加する（既存の jobs / queues / audit_log は保持）。
+既存 DB に対しても冪等で、`jobs` の `output_path` / `error_path` / `join_mode` / `service` /
+`resume_step` / `deps` の 6 列を `ALTER TABLE` で追加する（既存の jobs / queues / audit_log は保持）。
 
 初期クラスは更新されない。再インストールしても利用者が F2 で調整した
 `max_concurrent` / `weight` は上書きされない。
@@ -296,6 +296,15 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 | `--allow-local-runner` | 無効 | `JOBQUE_RUNNER=local` を許可 |
 | `--container-uid` | なし（デーモン UID） | コンテナの実行 UID |
 | `--container-gid` | なし（デーモン GID） | コンテナの実行 GID |
+| `--http-listen` | 無効 | HTTP API の待受（例 `127.0.0.1:8765`）。`--api-token-file` が必須 |
+| `--api-token-file` | なし | HTTP API のトークン JSON。0600 の通常ファイル |
+| `--allow-public-api` | 無効 | HTTP API の非ループバック待受を許可（TLS はプロキシで終端） |
+| `--secrets-dir` | なし | `steps[].secrets` が参照する secret ファイルの 0700 ディレクトリ |
+| `--notify-webhook` | なし | 終端通知の webhook URL（Slack 互換 JSON） |
+| `--notify-email` | なし | 終端通知のメール宛先（`sendmail -t`） |
+| `--notify-on` | `failure` | 通知イベント。`success,failure` |
+| `--max-running-per-owner` | 0（無制限） | owner ごとの実行中ジョブ上限 |
+| `--max-active-per-owner` | 0（無制限） | owner ごとの実行中＋待ちジョブ上限（提出時に検査） |
 
 表は jobqd の起動オプション。jobqtop が受け付けるのは `--db` / `--socket` /
 `--catalog-dir` / `--allowed-root` / `--allowed-image` / `--image-allowlist` /
@@ -898,9 +907,9 @@ jobqtop list
 
 | 成果物 | 役割 |
 | --- | --- |
-| `jobque_core` (`src/lib.rs`) | model / util / db / yaml / schedule / submit / sched / exec / catalog / uds / metrics / inspect / config / control / policy |
+| `jobque_core` (`src/lib.rs`) | model / util / db / yaml / schedule / submit / sched / exec / catalog / uds / http / notify / metrics / inspect / config / control / policy |
 | `jqinit` | DB スキーマと既定 4 クラスの初期化 |
-| `jobqd` | ポーリング、WRR ディスパッチ、ワーカ、定期発効、UDS サーバ、メトリクス |
+| `jobqd` | ポーリング、WRR ディスパッチ、ワーカ、定期発効、UDS/HTTP サーバ、通知、メトリクス |
 | `jobqtop` | crossterm 製 TUI と旧 `jobqctl` の全サブコマンド。`c` の制御パネルから同じ操作を実行 |
 
 依存クレート: `rusqlite` (bundled) / `serde` / `serde_yaml` / `serde_json` /
@@ -910,7 +919,7 @@ jobqtop list
 
 | 項目 | 内容 |
 | --- | --- |
-| `jobs` | 39 列。基本列に `output_path` / `error_path` / `join_mode` / `service` を追加 |
+| `jobs` | 41 列。基本列に `output_path` / `error_path` / `join_mode` / `service` / `resume_step` / `deps` を追加 |
 | ビュー | `v_class_utilization` / `v_wait_time` / `v_job_timeline` |
 | 監査 | `audit_log` は既定 90 日、最大 100 万行、参照は `LIMIT 1000` |
 | UDS コマンド | `PING` / `STATUS` / `WAKE` / `KILL` / `PAUSE` / `RESUME` / `PRIO` |
@@ -923,7 +932,8 @@ jobqtop list
 - 標準入力の対話を前提とするバッチジョブ、大容量共有メモリ、外部 GUI は対象外（service の attach は §5.7.3）。
 - リソース容量はノード固定の推定値（CPU≤64 / GPU≤16、メモリは追跡のみ）。
   設定可能なワーカープールは持たない。
-- チェックポイント機構は無い。長時間ジョブは `spec.array` で分割する。
+- 再試行は失敗ステップから再開するが、アプリケーション固有のチェックポイント
+  （計算途中の状態保存）は定義側で実装する。長時間ジョブは `spec.array` で分割する。
 - 1 回実行ジョブの lease は 120 秒で、実行中に更新されない。120 秒を超える処理は service ジョブにするか、`array` で 120 秒以内に分割する。
 - 仕様側で未実装と決定済みの P9（drain 中の手動投入拒否）と P11（Shift-F11）は存在しない。
 
@@ -944,8 +954,9 @@ jobqtop list
       +--------------------+       +--------------------+
       | jobqtop (CLI)      |------>| jobs / audit_log   |<---- jqinit (初期化)
       +--------------------+       | SQLite (0600)      |
-              |                    +--------------------+
-              | UDS 制御                    ^
+      | http.rs (API)      |------>|                    |
+      +--------------------+       +--------------------+
+              | UDS 制御 / HTTP API         ^
               v                            | dequeue_one (BEGIN IMMEDIATE)
       +--------------------+                v
       | jobqtop (TUI)      |       +--------------------+
@@ -975,7 +986,8 @@ jobque/                          Cargo.toml (package: jobque, lib: jobque_core)
 +-- src/
 |   +-- lib.rs                   pub mod: model, util, db, yaml, schedule,
 |   |                                    submit, sched, exec, catalog, uds,
-|   |                                    metrics, inspect, config, control, policy
+|   |                                    http, notify, metrics, inspect, config,
+|   |                                    control, policy
 |   +-- model.rs                 共有型・状態コード・既定パス・バージョン
 |   +-- util.rs                  パス正規化・検証・原子書き込み
 |   +-- db.rs                    SQLite / トランザクション / 監査 / スキーマ
@@ -986,6 +998,8 @@ jobque/                          Cargo.toml (package: jobque, lib: jobque_core)
 |   +-- exec.rs                  Docker/local 実行 / lease / retry / 復帰
 |   +-- catalog.rs               定義カタログ同期 / 定期サブミット
 |   +-- uds.rs                   SO_PEERCRED 認証 / 制御コマンド
+|   +-- http.rs                  HTTP API / Bearer トークン / ロール
+|   +-- notify.rs                webhook / sendmail 通知
 |   +-- metrics.rs               Prometheus 形式メトリクス
 |   +-- inspect.rs               explain / 履歴の共通判定
 |   +-- config.rs                3 バイナリ共通の CLI パーサ（jobqtop は制御サブコマンドも保持）
@@ -1047,7 +1061,8 @@ TUI キーは `src/bin/jobqtop.rs` の `handle_key()` と `tests/tui_pty.py` /
   `--notify-on success,failure`。webhook は `text` と構造化フィールドを含む JSON。
   配送結果は `audit_log` の `notify` に残る。通知失敗はジョブ状態を変えない。
 - 依存: `spec.dependsOn: [定義ID...]` はその定義の最新ジョブが `A` かつ exit 0 に
-  なるまで待つ。`spec.after: ["<job-id>"]` は明示ジョブを待つ。待機理由は
+  なるまで待つ。まだ一度も実行されていない定義は待機し続ける（`explain` に
+  `no prior job` と出る）。`spec.after: ["<job-id>"]` は明示ジョブを待つ。待機理由は
   `jobqtop explain <id>` に出る。失敗した親は自動再実行されない。
 - 再開: 一時エラー（timeout / lease 切れなど）の再試行は `resume_step` から実行し、
   完了済みステップを繰り返さない。非ゼロ終了は従来どおり恒久失敗で、再試行しない。

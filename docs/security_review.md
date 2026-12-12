@@ -105,15 +105,15 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 - 認証: `Authorization: Bearer <token>`。トークンは JSON ファイル（0600 の通常ファイル、
   symlink 不可）からリクエストごとに再読込し、比較は定数時間。ロールは `view` / `submit` /
   `admin`。`submit` は自分の job の cancel/rerun のみ、`admin` は全 job。
-- 公開範囲: 既定はループバックのみ。`0.0.0.0` 等は `--allow-public-api` が必須。
+- 公開範囲: `--http-listen` 指定時、既定ではループバックのみ。`0.0.0.0` 等は `--allow-public-api` が必須。
   TLS は終端しない（リバースプロキシ前提）。
 - 入力: YAML は CLI と同じ `parse_with_extends` と `SecurityPolicy::validate_spec` を通る。
   DSN テンプレートの未知プレースホルダ、`.jobque` 予約（`.jobque.local` を除く）は拒否。
 - secret: `--secrets-dir` は 0700 の実ディレクトリ、ファイルは symlink 不可・通常ファイル・
-  64 KiB 以下。値は DB/監査ログに保存しない。キーは `JOBQUE_` を拒否。
+  group/world 読み取り不可（0600 など）・64 KiB 以下。値は DB/監査ログに保存しない。キーは `JOBQUE_` を拒否。
 - 通知: webhook は http/https のみ、5 秒タイムアウト。メールは改行を含む宛先を拒否。
   宛先は jobqd の起動フラグのみで、YAML から任意 URL を指定できない。
-- 回帰: `tests/e2e_api.sh`（401/403/201、SDK、ロール、cancel、通知）。
+- 回帰: `tests/e2e_api.sh`（401/403/201、SDK、ロール、DSN テンプレート、依存、再開、secret、cancel、通知）。
 
 ## 追加対応（残リスクの解消）
 

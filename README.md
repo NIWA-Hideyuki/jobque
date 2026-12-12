@@ -14,6 +14,7 @@ DSN（Data Source Name）は「データの置き場所」を表す論理パス�
 cd jobque
 cargo build --release
 cargo test
+make build-musl   # 静的バイナリ。musl-tools (musl-gcc) と rustup target が必要
 make install      # ~/.local/bin, systemd --user unit, 実行ディレクトリ, DB 初期化
 ```
 
@@ -24,21 +25,22 @@ Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で相�
 
 | 成果物 | 役割 |
 | --- | --- |
-| `jobque_core` (src/lib.rs) | 共有契約・DB・YAML・スケジュール・スケジューラ・実行・カタログ・UDS・メトリクス |
+| `jobque_core` (src/lib.rs) | 共有契約・DB・YAML・スケジュール・スケジューラ・実行・カタログ・UDS・HTTP API・通知・メトリクス |
 | `jqinit` | DB スキーマと 4 既定クラスの初期化 |
-| `jobqd` | ポーリング／WRR ディスパッチ／ワーカ／定期発効／UDS サーバ／メトリクス |
+| `jobqd` | ポーリング／WRR ディスパッチ／ワーカ／定期発効／UDS・HTTP サーバ／通知／メトリクス |
 | `jobqtop` | crossterm 製 htop 風 TUI（クラス別表示、選択、F キー操作、定義管理、詳細ログ）＋旧 `jobqctl` の全操作。サブコマンド付きなら CLI として、省略時は TUI として起動 |
 
 主要モジュール: `model.rs`（全共有型・状態コード）、`db.rs`（SQLite/トランザクション・監査）、
 `yaml.rs`（スキーマ検証・`spec.extends` ディープマージ）、`schedule.rs`（周期系列・DST 規則）、
 `sched.rs`（WRR・エージング・リソース filling・dequeue・explain）、
 `exec.rs`（Docker/local 実行・lease・timeout・retry・scratch・復帰）、
-`catalog.rs`（定義カタログ同期・定期サブミット）、`uds.rs`（`SO_PEERCRED` 認証）。
+`catalog.rs`（定義カタログ同期・定期サブミット）、`uds.rs`（`SO_PEERCRED` 認証）、
+`http.rs`（HTTP API・トークン認証）、`notify.rs`（webhook / メール通知）。
 
 ### データモデルからの差分
 
-`jobs` に 4 列を追加した（`steps` JSON / 環境変数に埋め込まれていた情報を明示化）:
-`output_path`, `error_path`, `join_mode`, `service`。定期リトライの発効時刻は `execution_time` を
+`jobs` に 6 列を追加した（`steps` JSON / 環境変数に埋め込まれていた情報を明示化）:
+`output_path`, `error_path`, `join_mode`, `service`, `resume_step`, `deps`。定期リトライの発効時刻は `execution_time` を
 `T` 状態のバックオフ締切として再利用する（スキーマ変更を増やさないため）。
 
 ## 0.14 の追加機能
@@ -136,9 +138,10 @@ unit のパス置換と 0600 権限を確認済み。既存 DB に対しては `
   設定可能なワーカープールは持たない。
 - WRR カーソルの `--persist-cursor` は cursor/credit/credit_cls を `meta` に保存する
 。
-- HTTP API はループバック既定。非ループバックは `--allow-public-api` が必要で、TLS は
-  リバースプロキシで終端する。チームの別 UID 利用者は UDS ではなく API を使う。
-- per-owner クォータ、secret 注入、Web UI、成果物リネージ、Postgres/リモートワーカー、
+- HTTP API は `--http-listen` を指定したときだけ有効。ループバック以外を待受けるには
+  `--allow-public-api` が必要で、TLS はリバースプロキシで終端する。チームの別 UID 利用者は UDS ではなく API を使う。
+- per-owner クォータとファイル secret 注入は実装済み。重み付きフェアシェア、
+  Vault/SOPS の直接連携、Web UI、成果物リネージ、Postgres/リモートワーカー、
   executor プラグイン、OTel export は未実装（P1/P2）。
 - コンテナ UID は既定でデーモン UID（非 root 必須）。別 UID へのマッピングは Linux の chown 制約上、デーモン権限での運用に依存する。
 

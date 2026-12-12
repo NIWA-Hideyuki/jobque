@@ -227,13 +227,14 @@ jobqd ... --secrets-dir ~/.config/jobque/secrets
 ```yaml
 steps:
   - image: alpine:3.20
-    command: ["/bin/sh", "-c", "curl -H \"Authorization: Bearer $API_TOKEN\" ..."]
+    command: ["/bin/sh", "-c", "printenv API_TOKEN"]
     secrets:
       API_TOKEN: api_token
 ```
 
-The daemon reads the file at execution time (regular file, no symlink, 0600
-directory) and injects it into the container/local environment. The job row
+The daemon reads the file at execution time (regular file, no symlink, no
+group/world permissions, 0700 directory) and injects it into the
+container/local environment. The job row
 stores only `{"API_TOKEN": "api_token"}`; the value is absent from `jobs.steps`,
 `jobs.environment` and `audit_log`. An external agent can populate the
 directory from Vault/SOPS; jobque itself does not talk to a secret manager.
@@ -316,10 +317,11 @@ daemon directly on the host instead.
 
 ## Status / non-goals
 
-P1/P2 items still on the roadmap: per-owner quotas and fair share, secret
-injection (file/Vault/SOPS), a read-only web UI, artifact lineage, Postgres +
-remote workers, executor plugins (K8s/Slurm) and OTel export. The core keeps
-SQLite and one host on purpose; WAL on a network filesystem is not supported.
+Per-owner quotas and file-based secret injection are implemented. Still on the
+roadmap (P1/P2): weighted fair share, direct Vault/SOPS integration, a
+read-only web UI, artifact lineage, Postgres + remote workers, executor
+plugins (K8s/Slurm) and OTel export. The core keeps SQLite and one host on
+purpose; WAL on a network filesystem is not supported.
 
 ## License
 

@@ -280,6 +280,12 @@ fn load_secret(cfg: &RunnerConfig, reference: &str) -> Result<String> {
     if fmeta.file_type().is_symlink() || !fmeta.is_file() {
         return Err(format!("secret {} must be a regular file", reference));
     }
+    if fmeta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "secret {} must not be group/world readable (chmod 600)",
+            reference
+        ));
+    }
     if fmeta.len() > 64 * 1024 {
         return Err(format!("secret {} is too large (max 64 KiB)", reference));
     }
@@ -1450,6 +1456,10 @@ mod tests {
         let link = dir.join("link");
         symlink(&f, &link).unwrap();
         assert!(load_secret(&cfg, "link").is_err());
+        // A group/world-readable secret file is refused.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_secret(&cfg, "token").is_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         // A world-readable secrets directory is refused.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(load_secret(&cfg, "token").is_err());
