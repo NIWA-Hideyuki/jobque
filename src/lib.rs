@@ -11,6 +11,8 @@ pub mod exec;
 pub mod catalog;
 pub mod uds;
 pub mod metrics;
+pub mod notify;
+pub mod http;
 pub mod inspect;
 pub mod config;
 pub mod control;

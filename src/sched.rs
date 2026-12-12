@@ -1,6 +1,6 @@
 //! Scheduler: weighted round robin across classes, aging, resource fills, dequeue.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use crate::db::{Db, Result};
 use crate::model::*;
 use crate::util::{epoch_now, iso_from, iso_now, iso_to, parse_memory};
@@ -11,9 +11,17 @@ pub struct Scheduler {
     pub credit: i64,
     pub credit_cls: String,
     pub persist: bool,
+    /// 0 = unlimited. Bounds one owner's running jobs so a single large array
+    /// cannot occupy every class slot.
+    pub max_running_per_owner: i64,
 }
 impl Default for Scheduler {
-    fn default() -> Self { Self { cursor: 0, credit: 0, credit_cls: String::new(), persist: false } }
+    fn default() -> Self {
+        Self {
+            cursor: 0, credit: 0, credit_cls: String::new(), persist: false,
+            max_running_per_owner: 0,
+        }
+    }
 }
 
 pub fn aging(wait_seconds: i64) -> i64 { (wait_seconds / IDLE_AGING_SECONDS).clamp(0, MAX_AGING) }
@@ -71,6 +79,8 @@ fn map_job_row(r: &rusqlite::Row<'_>) -> std::result::Result<Job, rusqlite::Erro
         submitted_at: r.get("submitted_at")?, queued_at: r.get("queued_at")?, updated_at: r.get("updated_at")?,
         started_at: r.get("started_at")?, finished_at: r.get("finished_at")?, worker_pid: r.get("worker_pid")?,
         container_id: r.get("container_id")?, attempt: r.get("attempt")?, resources_cpu: r.get("resources_cpu")?,
+        resume_step: r.get("resume_step")?,
+        deps: serde_json::from_str(&r.get::<_, String>("deps").unwrap_or_else(|_| "[]".into())).unwrap_or_default(),
         resources_memory: r.get("resources_memory")?, resources_gpu: r.get("resources_gpu")?,
         rerunable: r.get::<_, i64>("rerunable")? != 0, retry_limit: r.get("retry_limit")?,
         hold_types: serde_json::from_str(&hold.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
@@ -92,6 +102,85 @@ fn sorted_for_class(jobs: &[Job], cls: &str) -> Vec<Job> {
             .then_with(|| a.seq.cmp(&b.seq))
     });
     v
+}
+
+/// Per-owner fairness gate. The running count excludes the candidate (it is
+/// still Q), so `max_running_per_owner=N` lets N jobs run and blocks the rest.
+pub fn owner_quota_block(c: &Connection, j: &Job, sched: &Scheduler) -> Result<Option<String>> {
+    if sched.max_running_per_owner > 0 {
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE owner=? AND state IN ('R','S')",
+                params![j.owner],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if n >= sched.max_running_per_owner {
+            return Ok(Some(format!(
+                "owner {} at max_running_per_owner {}/{}",
+                j.owner, n, sched.max_running_per_owner
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Check every dependency edge. Returns `Some(reason)` when the job must wait.
+/// `dependsOn` is satisfied by the newest job of that definition reaching
+/// archive with exit_status 0; `after` names an explicit job id.
+pub fn dependency_block(c: &Connection, j: &Job) -> Result<Option<String>> {
+    for dep in &j.deps {
+        match dep {
+            Dep::Def(def_id) => {
+                let row: Option<(String, Option<i64>, String)> = c
+                    .query_row(
+                        "SELECT job_id,exit_status,state FROM jobs WHERE definition_id=? AND job_id<>? ORDER BY seq DESC LIMIT 1",
+                        params![def_id, j.job_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                match row {
+                    None => return Ok(Some(format!("waiting for definition {}: no prior job", def_id))),
+                    Some((id, status, state)) => {
+                        if state != "A" || status != Some(0) {
+                            return Ok(Some(format!(
+                                "waiting for definition {}: newest job {} is {}{}",
+                                def_id,
+                                id,
+                                state,
+                                status.map(|s| format!(" exit={}", s)).unwrap_or_default()
+                            )));
+                        }
+                    }
+                }
+            }
+            Dep::Job(job_id) => {
+                let row: Option<(String, Option<i64>)> = c
+                    .query_row(
+                        "SELECT state,exit_status FROM jobs WHERE job_id=?",
+                        params![job_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                match row {
+                    None => return Ok(Some(format!("waiting for job {}: not found", job_id))),
+                    Some((state, status)) => {
+                        if state != "A" || status != Some(0) {
+                            return Ok(Some(format!(
+                                "waiting for job {}: state {}{}",
+                                job_id,
+                                state,
+                                status.map(|s| format!(" exit={}", s)).unwrap_or_default()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn fits(j: &Job, used: &ResourcesUsed, _total: &ResourcesUsed) -> bool {
@@ -137,6 +226,8 @@ pub fn dequeue_one(db: &Db, sched: &mut Scheduler) -> Result<Option<Job>> {
             let cand = sorted_for_class(&jobs, &q.class);
             let mut picked = None;
             for j in cand {
+                if dependency_block(c, &j)?.is_some() { continue; }
+                if owner_quota_block(c, &j, sched)?.is_some() { continue; }
                 if fits(&j, &used, &total) { picked = Some(j); break; }
             }
             let Some(job) = picked else {
@@ -183,6 +274,12 @@ pub fn explain_with(db: &Db, job_id: &str, sched: Option<&Scheduler>) -> Result<
         running_resources(&conn).unwrap_or_default()
     };
     if !fits(&j, &used, &used) { reasons.push("insufficient resources".into()); }
+    {
+        let conn = db.reader();
+        if let Some(r) = dependency_block(&conn, &j).unwrap_or(None) {
+            reasons.push(r);
+        }
+    }
 
     // A queued peer in the same class with a higher effective priority wins.
     {

@@ -41,6 +41,28 @@ pub struct DaemonArgs {
     #[arg(long = "container-uid")] pub container_uid: Option<u32>,
     #[arg(long = "container-gid")] pub container_gid: Option<u32>,
     #[arg(long = "allow-root", default_value_t = false)] pub allow_root: bool,
+    /// HTTP API listen address (e.g. 127.0.0.1:8765). Disabled when omitted.
+    #[arg(long = "http-listen")] pub http_listen: Option<String>,
+    /// JSON token file used by the HTTP API. Required with --http-listen.
+    #[arg(long = "api-token-file")] pub api_token_file: Option<String>,
+    /// Permit binding the HTTP API to a non-loopback address (use a TLS proxy).
+    #[arg(long = "allow-public-api", default_value_t = false)] pub allow_public_api: bool,
+    /// POST terminal-state notifications here (Slack-compatible JSON body).
+    #[arg(long = "notify-webhook")] pub notify_webhook: Option<String>,
+    /// Send terminal-state notifications by mail through sendmail(8).
+    #[arg(long = "notify-email")] pub notify_email: Option<String>,
+    /// Comma-separated events: success,failure (default failure).
+    #[arg(long = "notify-on", default_value = "failure")] pub notify_on: String,
+    /// Max running jobs per owner (0 = unlimited).
+    #[arg(long = "max-running-per-owner", default_value_t = 0,
+          value_parser = clap::value_parser!(i64).range(0i64..=1000000i64))]
+    pub max_running_per_owner: i64,
+    /// Max active jobs (running + queued) per owner (0 = unlimited).
+    #[arg(long = "max-active-per-owner", alias = "max-queued-per-owner", default_value_t = 0,
+          value_parser = clap::value_parser!(i64).range(0i64..=1000000i64))]
+    pub max_active_per_owner: i64,
+    /// Directory of secret files referenced by `steps[].secrets`.
+    #[arg(long = "secrets-dir")] pub secrets_dir: Option<String>,
 }
 
 /// The former jobqctl subcommands. With no subcommand jobqtop starts the TUI;

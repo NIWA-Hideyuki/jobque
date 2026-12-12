@@ -9,7 +9,7 @@ use jobque_core::db::Db;
 use jobque_core::exec::{self, RunnerConfig};
 use jobque_core::model::JobState;
 use jobque_core::util::{epoch_now, iso_now, iso_to};
-use jobque_core::{catalog, metrics, sched, uds};
+use jobque_core::{catalog, http, metrics, sched, uds};
 
 fn main() {
     let args = DaemonArgs::parse();
@@ -41,6 +41,17 @@ fn main() {
         args.container_uid, args.container_gid, args.allow_root,
         args.no_user_images,
     ) { Ok(p) => p, Err(e) => die(&e) };
+    let notify_on: Vec<String> = args
+        .notify_on
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for ev in &notify_on {
+        if ev != "success" && ev != "failure" {
+            die(&format!("--notify-on must be success,failure (got {})", ev));
+        }
+    }
     let cfg = Arc::new(RunnerConfig {
         allowed_root: root.clone(), poll_ms: (args.poll_interval * 1000.0 / 4.0).max(50.0) as u64,
         runner,
@@ -48,6 +59,10 @@ fn main() {
         audit_days: args.audit_days,
         allow_local: args.allow_local_runner,
         policy: policy.clone(),
+        notify_webhook: args.notify_webhook.clone(),
+        notify_email: args.notify_email.clone(),
+        notify_on,
+        secrets_dir: args.secrets_dir.clone(),
     });
     if let Err(e) = exec::create_dirs_secure(std::path::Path::new(&format!("{}/.jobque/scratch", root))) { die(&format!("allowed-root: {}", e)); }
 
@@ -74,10 +89,42 @@ fn main() {
         if let Err(e) = uds::serve(uds_ctx) { eprintln!("jobqd: UDS server: {}", e); }
         let _ = uds_db;
     });
+
+    // Optional HTTP API. It shares the DB and the security policy with the
+    // UDS path but uses bearer tokens and roles instead of SO_PEERCRED.
+    if let Some(listen) = args.http_listen.clone() {
+        let token_file = match args.api_token_file.clone() {
+            Some(p) if !p.is_empty() => p,
+            _ => die("--http-listen requires --api-token-file"),
+        };
+        if let Err(e) = http::validate_token_file(&token_file) { die(&e); }
+        let http_ctx = Arc::new(http::HttpCtx {
+            db: db.clone(),
+            cfg: (*cfg).clone(),
+            token_file,
+            catalog_dir: args.catalog_dir.clone(),
+            root: root.clone(),
+            policy: policy.clone(),
+            wake: wake.clone(),
+        });
+        let allow_public = args.allow_public_api;
+        std::thread::spawn(move || {
+            if let Err(e) = http::serve(&listen, allow_public, http_ctx) {
+                eprintln!("jobqd: HTTP server: {}", e);
+            }
+        });
+    }
     sd_notify("READY=1\nSTATUS=running");
     let _ = db.meta_set("daemon_status", "running");
 
-    let mut scheduler = sched::Scheduler { persist: args.persist_cursor, ..Default::default() };
+    // The queued-job cap is enforced at submission, where the array size is
+    // known; storing it in meta lets CLI/TUI/API submissions share one policy.
+    let _ = db.meta_set("max_active_per_owner", &args.max_active_per_owner.to_string());
+    let mut scheduler = sched::Scheduler {
+        persist: args.persist_cursor,
+        max_running_per_owner: args.max_running_per_owner,
+        ..Default::default()
+    };
     if args.persist_cursor {
         if let Some(v) = db.meta_get("wrr_cursor").and_then(|s| s.parse::<usize>().ok()) { scheduler.cursor = v; }
         if let Some(v) = db.meta_get("wrr_credit").and_then(|s| s.parse::<i64>().ok()) { scheduler.credit = v; }

@@ -36,9 +36,10 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn write(db: &Db, path: &str) -> Result<()> {
-    let p = home_expand(path);
-    if let Some(parent) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+/// Render the Prometheus exposition text without touching the filesystem.
+/// The HTTP `/metrics` endpoint and the optional local file share this so the
+/// two views cannot drift.
+pub fn render(db: &Db) -> Result<String> {
     let c = db.reader();
     let mut out = String::new();
     out.push_str("# HELP jobque_jobs Jobs by state.\n# TYPE jobque_jobs gauge\n");
@@ -73,6 +74,14 @@ pub fn write(db: &Db, path: &str) -> Result<()> {
     out.push_str(&format!("jobque_run_seconds_total {}\n", total_run));
     drop(st);
     drop(c);
+    Ok(out)
+}
 
+pub fn write(db: &Db, path: &str) -> Result<()> {
+    let p = home_expand(path);
+    if let Some(parent) = std::path::Path::new(&p).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out = render(db)?;
     write_atomic(std::path::Path::new(&p), out.as_bytes())
 }

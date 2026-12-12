@@ -1,4 +1,4 @@
-.PHONY: all build install uninstall upgrade test clean --purge uninstall-purge
+.PHONY: all build build-musl dist docker-build install uninstall upgrade test clean --purge uninstall-purge
 
 PREFIX ?= $(HOME)
 BINDIR ?= $(PREFIX)/.local/bin
@@ -9,6 +9,8 @@ ALLOWEDROOT ?= $(PREFIX)/srv/jobque
 DB_PATH ?= $(STATEDIR)/jobque.db
 DESTDIR ?=
 BUILD ?= target/release
+VERSION ?= $(shell awk -F'"' '/^version =/{print $$2; exit}' Cargo.toml)
+MUSL_TARGET ?= x86_64-unknown-linux-musl
 PURGE ?= 0
 # Indirect reference: keeps `make -n` from executing the recursive install.
 SUBMAKE = $(MAKE)
@@ -17,6 +19,26 @@ all: build
 
 build:
 	cargo build --release
+
+# Fully static Linux binary. Requires `musl-gcc` (Debian/Ubuntu: musl-tools;
+# Alpine: musl-dev) and `rustup target add $(MUSL_TARGET)`. `make docker-build`
+# is the reproducible alternative when the host has no musl toolchain.
+build-musl:
+	rustup target add $(MUSL_TARGET)
+	@command -v musl-gcc >/dev/null 2>&1 || { \
+	  echo "build-musl: musl-gcc not found; install musl-tools (or use make docker-build)" >&2; exit 1; }
+	CC_x86_64_unknown_linux_musl=musl-gcc \
+	  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+	  cargo build --release --target $(MUSL_TARGET)
+
+dist: build-musl
+	mkdir -p dist
+	tar -C target/$(MUSL_TARGET)/release -czf dist/jobque-$(VERSION)-$(MUSL_TARGET).tar.gz jqinit jobqd jobqtop
+	cd dist && sha256sum jobque-$(VERSION)-$(MUSL_TARGET).tar.gz > jobque-$(VERSION)-$(MUSL_TARGET).tar.gz.sha256
+	@echo "dist/jobque-$(VERSION)-$(MUSL_TARGET).tar.gz"
+
+docker-build:
+	docker build -t jobque:$(VERSION) .
 
 test:
 	cargo test
@@ -31,6 +53,7 @@ test:
 	bash tests/e2e_docker.sh
 	bash tests/e2e_user_images.sh
 	bash tests/e2e_service.sh
+	bash tests/e2e_api.sh
 
 install: build
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(STATEDIR) $(DESTDIR)$(CATALOGDIR) $(DESTDIR)$(ALLOWEDROOT) $(DESTDIR)$(UNITDIR)

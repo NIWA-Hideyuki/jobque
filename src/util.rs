@@ -187,9 +187,17 @@ pub fn normalize_abs(path: &str) -> String {
 /// The fully joined path is normalized before the containment check, so
 /// `a/../b` is accepted while a path that truly escapes the root is rejected.
 /// Any `.jobque` substring is reserved for internal scratch and refused.
+pub fn uses_reserved_namespace(path: &str) -> bool {
+    // `.jobque` anywhere in a path is reserved (the historical contract),
+    // except the literal job-id suffix `.jobque.local`. Without this
+    // exception a `{job_id}` template such as /out/{job_id}.log could never
+    // be expanded, because every job id ends in that suffix.
+    path.replace(".jobque.local", "").contains(".jobque")
+}
+
 pub fn resolve_logical(allowed_root: &str, logical: &str) -> Result<PathBuf, String> {
     if logical.is_empty() { return Err("empty dsn path".into()); }
-    if logical.contains(".jobque") {
+    if uses_reserved_namespace(logical) {
         return Err("dsn may not use the internal .jobque namespace".into());
     }
     let root_s = normalize_abs(allowed_root);
@@ -383,6 +391,74 @@ pub fn rotate_log(path: &str, max_bytes: u64, keep_days: i64) -> std::io::Result
 /// Local wall-clock label for display (host local timezone).
 pub fn local_now_label() -> String { Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string() }
 
+/// Placeholders accepted in a DSN template. Unknown braces are rejected at
+/// validation time so a typo cannot silently create a literal `{...}` path.
+pub const DSN_PLACEHOLDERS: &[&str] = &[
+    "index", "date", "datetime", "attempt", "job_id", "seq", "name", "owner",
+];
+
+pub struct DsnVars<'a> {
+    pub job_id: &'a str,
+    pub seq: i64,
+    pub name: &'a str,
+    pub owner: &'a str,
+    pub attempt: i64,
+    pub array_index: Option<i64>,
+}
+
+/// Validate every `{placeholder}` in a DSN template. A stray `{` or `}` is an
+/// error; `{{`/`}}` are not escape sequences because a literal brace is not
+/// useful in a jobque logical path.
+pub fn validate_dsn_template(s: &str) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let close = s[i + 1..]
+                    .find('}')
+                    .map(|n| i + 1 + n)
+                    .ok_or_else(|| "unclosed '{' in dsn template".to_string())?;
+                let key = &s[i + 1..close];
+                if !DSN_PLACEHOLDERS.contains(&key) {
+                    return Err(format!(
+                        "unknown dsn placeholder '{{{}}}' (allowed: {})",
+                        key,
+                        DSN_PLACEHOLDERS.join(", ")
+                    ));
+                }
+                i = close + 1;
+            }
+            b'}' => return Err("unmatched '}' in dsn template".into()),
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Expand a DSN template. `date` is UTC YYYY-MM-DD and `datetime` is
+/// YYYYMMDDTHHMMSSZ; both are evaluated per attempt so a retry after midnight
+/// lands in the new day's directory.
+pub fn expand_dsn_template(s: &str, vars: &DsnVars<'_>) -> String {
+    if !s.contains('{') {
+        return s.to_string();
+    }
+    let now = Utc::now();
+    let date = now.format("%Y-%m-%d").to_string();
+    let datetime = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let index = vars.array_index.unwrap_or(0).to_string();
+    let seq = vars.seq.to_string();
+    let attempt = vars.attempt.to_string();
+    s.replace("{index}", &index)
+        .replace("{date}", &date)
+        .replace("{datetime}", &datetime)
+        .replace("{attempt}", &attempt)
+        .replace("{job_id}", vars.job_id)
+        .replace("{seq}", &seq)
+        .replace("{name}", vars.name)
+        .replace("{owner}", vars.owner)
+}
+
 #[macro_export]
 macro_rules! jlog {
     ($($arg:tt)*) => {{
@@ -435,5 +511,25 @@ mod tests {
         assert!(std::fs::OpenOptions::new().write(true).create_new(true)
             .custom_flags(libc::O_NOFOLLOW).mode(0o600).open(dir.join("x")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsn_templates_validate_and_expand() {
+        for good in ["/out/{index}.log", "/{date}/{attempt}/{job_id}.log", "/{datetime}-{seq}-{name}-{owner}"] {
+            assert!(validate_dsn_template(good).is_ok(), "accept {good}");
+        }
+        for bad in ["/out/{nope}.log", "/out/{index", "/out/index}", "/out/{{index}}"] {
+            assert!(validate_dsn_template(bad).is_err(), "reject {bad}");
+        }
+        let vars = DsnVars {
+            job_id: "7.jobque.local", seq: 7, name: "demo", owner: "alice",
+            attempt: 2, array_index: Some(42),
+        };
+        let out = expand_dsn_template("/out/{index}/{date}/{job_id}/{attempt}/{seq}-{name}-{owner}.log", &vars);
+        assert!(out.starts_with("/out/42/"), "{out}");
+        assert!(out.contains("/7.jobque.local/2/7-demo-alice.log"), "{out}");
+        assert!(!out.contains('{'), "{out}");
+        // Literal paths are returned unchanged.
+        assert_eq!(expand_dsn_template("/data/in.csv", &vars), "/data/in.csv");
     }
 }

@@ -2,7 +2,7 @@
 
 対象: `/home/ユーザ/hermes-project/jobque/jobque`
 実施日: 2026-11-29
-最終更新: 2026-12-10（0.13.6: `run` 拒否リストの追加）
+最終更新: 2026-12-12（0.14.0: HTTP API トークン/ロール、通知、DSN テンプレート）
 
 ## 脅威モデル
 
@@ -87,16 +87,33 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 - `--allow-local-runner` 無しのローカルランナー起動拒否
 - 無応答クライアントがいても UDS が応答する
 - ソケット 0600／親ディレクトリ 0700／ログ 0600／scratch 0700
+- HTTP API のトークン漏洩・ロール逸脱・トークンファイルの権限・非ループバック公開
+- webhook/メール通知のヘッダ注入・内部 URL への SSRF（宛先は運用者設定のみ）
 - backup サイドカの生成と、サイドカ欠失時の restore 拒否
 - 許可リスト外イメージの拒否と `--allowed-image` による許可
 - ユーザー実行時追加（`jobqtop image add/remove`）の反映と削除後の拒否、`--no-user-images` による無効化
 - 0.0.0.0 公開の既定拒否と `--allow-public-ports` による許可
 - 実サービスコンテナへの HTTP 200 到達と UDS KILL 後のクリーンアップ
 
-その他の検証: `cargo test` 73 件（lib 57 + jobqtop 2 + integration 14）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_docker.sh`,
-`e2e_user_images.sh`, `e2e_conformance.sh`, `security_e2e.sh`, `e2e_service.sh`, `tui_pty.py`, `tui_conformance_pty.py`,
+その他の検証: `cargo test` 84 件（lib 64 + jobqtop 2 + integration 18）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_docker.sh`,
+`e2e_user_images.sh`, `e2e_conformance.sh`, `security_e2e.sh`, `e2e_service.sh`, `e2e_api.sh`, `tui_pty.py`, `tui_conformance_pty.py`,
 `tui_defs_pty.py` すべて通過。
 ステージング install で実 DB は不変。
+
+## HTTP API（0.14.0）
+
+- 認証: `Authorization: Bearer <token>`。トークンは JSON ファイル（0600 の通常ファイル、
+  symlink 不可）からリクエストごとに再読込し、比較は定数時間。ロールは `view` / `submit` /
+  `admin`。`submit` は自分の job の cancel/rerun のみ、`admin` は全 job。
+- 公開範囲: 既定はループバックのみ。`0.0.0.0` 等は `--allow-public-api` が必須。
+  TLS は終端しない（リバースプロキシ前提）。
+- 入力: YAML は CLI と同じ `parse_with_extends` と `SecurityPolicy::validate_spec` を通る。
+  DSN テンプレートの未知プレースホルダ、`.jobque` 予約（`.jobque.local` を除く）は拒否。
+- secret: `--secrets-dir` は 0700 の実ディレクトリ、ファイルは symlink 不可・通常ファイル・
+  64 KiB 以下。値は DB/監査ログに保存しない。キーは `JOBQUE_` を拒否。
+- 通知: webhook は http/https のみ、5 秒タイムアウト。メールは改行を含む宛先を拒否。
+  宛先は jobqd の起動フラグのみで、YAML から任意 URL を指定できない。
+- 回帰: `tests/e2e_api.sh`（401/403/201、SDK、ロール、cancel、通知）。
 
 ## 追加対応（残リスクの解消）
 

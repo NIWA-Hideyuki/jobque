@@ -1,0 +1,175 @@
+//! Terminal-state notifications: generic webhook (Slack-compatible), email.
+//!
+//! Delivery is best effort and bounded: the worker calls this only after the
+//! job reached a terminal state, so a slow endpoint cannot hold a queue slot.
+//! A webhook URL is restricted to http/https; an email address is rejected if
+//! it contains a header separator. The daemon logs the attempt to audit_log
+//! under `notify`, but never puts the payload or a secret in the audit row.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use crate::db::Db;
+use crate::exec::RunnerConfig;
+use crate::model::Job;
+use crate::util::{epoch_now, iso_to};
+
+fn event_enabled(cfg: &RunnerConfig, success: bool) -> bool {
+    let want = if success { "success" } else { "failure" };
+    cfg.notify_on.iter().any(|e| e == want)
+}
+
+fn valid_webhook(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+fn valid_email(addr: &str) -> bool {
+    !addr.is_empty()
+        && !addr.contains('\n')
+        && !addr.contains('\r')
+        && addr.contains('@')
+        && addr.len() <= 320
+}
+
+fn payload(job: &Job, success: bool, reason: &str) -> serde_json::Value {
+    let duration = match (job.started_at.as_deref().and_then(iso_to), job.finished_at.as_deref().and_then(iso_to)) {
+        (Some(a), Some(b)) => (b - a).max(0),
+        _ => 0,
+    };
+    let event = if success { "success" } else { "failure" };
+    let text = format!(
+        "[jobque] {} {} (job {}, class {}, exit {}, attempt {}){}",
+        job.job_name,
+        if success { "succeeded" } else { "failed" },
+        job.job_id,
+        job.class,
+        job.exit_status.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+        job.attempt,
+        if reason.is_empty() { String::new() } else { format!(": {}", reason) }
+    );
+    serde_json::json!({
+        "text": text,
+        "event": event,
+        "job_id": job.job_id,
+        "name": job.job_name,
+        "owner": job.owner,
+        "class": job.class,
+        "state": job.state.code(),
+        "exit_status": job.exit_status,
+        "attempt": job.attempt,
+        "reason": reason,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+        "duration_seconds": duration,
+        "definition_id": job.definition_id,
+        "array_id": job.array_id,
+        "array_index": job.array_index,
+    })
+}
+
+fn post_webhook(url: &str, body: &str) -> Result<(), String> {
+    if !valid_webhook(url) {
+        return Err("webhook must be an http(s) URL without whitespace".into());
+    }
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "5",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {}", e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn send_email(addr: &str, job: &Job, success: bool, body: &str) -> Result<(), String> {
+    if !valid_email(addr) {
+        return Err("invalid notification email address".into());
+    }
+    let subject = format!(
+        "[jobque] {} {} ({})",
+        job.job_name,
+        if success { "succeeded" } else { "failed" },
+        job.job_id
+    );
+    let mut child = Command::new("sendmail")
+        .arg("-t")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sendmail: {}", e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mail = format!(
+            "To: {}\nSubject: {}\nContent-Type: text/plain; charset=UTF-8\n\n{}\n",
+            addr, subject, body
+        );
+        stdin.write_all(mail.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Dispatch every configured channel for one terminal transition. Returns one
+/// line per attempted target for the audit detail. An endpoint failure never
+/// changes the job state.
+pub fn dispatch(
+    db: &Db,
+    cfg: &RunnerConfig,
+    job: &Job,
+    success: bool,
+    reason: &str,
+) -> Vec<String> {
+    if !event_enabled(cfg, success) {
+        return Vec::new();
+    }
+    let value = payload(job, success, reason);
+    let body = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+    let mut notes = Vec::new();
+    if let Some(url) = cfg.notify_webhook.as_deref().filter(|u| !u.is_empty()) {
+        let target = url.split('?').next().unwrap_or(url).to_string();
+        match post_webhook(url, &body) {
+            Ok(()) => notes.push(format!("webhook {}: ok", target)),
+            Err(e) => notes.push(format!("webhook {}: {}", target, e)),
+        }
+    }
+    if let Some(addr) = cfg.notify_email.as_deref().filter(|a| !a.is_empty()) {
+        match send_email(addr, job, success, &body) {
+            Ok(()) => notes.push(format!("email {}: ok", addr)),
+            Err(e) => notes.push(format!("email {}: {}", addr, e)),
+        }
+    }
+    if !notes.is_empty() {
+        let detail = serde_json::json!({
+            "event": if success { "success" } else { "failure" },
+            "at": epoch_now(),
+            "results": notes,
+        });
+        let _ = db.audit("worker", "notify", "jobs", &job.job_id, &detail.to_string());
+    }
+    notes
+}

@@ -509,7 +509,7 @@ impl App {
         let id = self.detail_job.clone().unwrap_or_default();
         let j = match self.db.get_job(&id)? { Some(j) => j, None => { self.screen = Screen::Main; return Ok(()); } };
         let _ = self.text(out, y,
-            &format!("Job {}  {}  class={} state={} attempt={}", j.job_id, j.job_name, j.class, j.state.code(), j.attempt),
+            &format!("Job {}  {}  class={} state={} attempt={} resume={}", j.job_id, j.job_name, j.class, j.state.code(), j.attempt, j.resume_step),
             Color::Cyan, true);
 
         let holds = if j.hold_types.is_empty() { "-".into() } else { j.hold_types.join(",") };

@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque 使用手引書 |
-| バージョン | 0.13.6（`src/model.rs` の `VERSION` と一致） |
+| バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
 | 更新日 | 2026-12-10 |
 | ステータス | 現行（実装済み動作を記載） |
@@ -179,7 +179,7 @@ jqinit --db ~/.local/state/jobque/jobque.db --busy-timeout 5000
 | `~/srv/jobque/` | DSN（§5.3.1）の論理ルート（`--allowed-root`）、scratch / ログ / 成果物 | 0700（ファイル 0600） |
 | `~/.config/systemd/user/jobqd.service` | systemd --user unit | make install が生成 |
 
-scratch は `<allowed-root>/.jobque/scratch/<job_id>/<attempt>/` に作られる。
+scratch は `<allowed-root>/.jobque/scratch/<job_id>/work/` に作られる（試行間で共有し、完了時に削除）。
 
 ### 3.4 バージョンアップ
 
@@ -318,6 +318,10 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 #### 5.3.1 DSN（論理パス）
 
 DSN（Data Source Name）は「データの置き場所」を表す論理パスで、データベースの接続文字列ではない。`inputs` / `outputs` の `dsn`、ジョブの `output` / `error` に書く。`--allowed-root` からの論理パスで、`/data/out.txt` は `<allowed-root>/data/out.txt` に解決される。例: `--allowed-root ~/srv/jobque` なら、`/out/guide-probe.txt` は `~/srv/jobque/out/guide-probe.txt` である。
+
+DSN では `{index}` / `{date}` / `{datetime}` / `{attempt}` / `{job_id}` / `{seq}` /
+`{name}` / `{owner}` を展開できる（0.14.0）。例: `output: /out/{date}/{job_id}.log`。
+未知のプレースホルダは投入時に拒否される。
 
 - コンテナ内では、同じ DSN 文字列がマウント先として使われる。上の例ならコンテナ内は `/out/guide-probe.txt` である。
 - `/data/x` のように先頭 `/` を付けた値は allowed-root 配下、`data/x` は同じ場所に解決される。コンテナ側のマウント先にも同じ文字列が使われるため、実用上は `/data/x` のような絶対パスで書くのが分かりやすい。
@@ -1030,3 +1034,27 @@ TUI キーは `src/bin/jobqtop.rs` の `handle_key()` と `tests/tui_pty.py` /
 `submit` / `list` / `explain` / `history` / `queues` / `dry-run` / `backup` /
 `restore` を実行して確認済み。§5.3.3 の run の 3 例は `explain --dry-run` と
 捨てデーモンでの実行（コンテナ UID と出力）で確認済み。
+
+
+## 0.14.0 の運用（API・通知・依存・再開）
+
+- HTTP API: `jobqd` に `--http-listen 127.0.0.1:8765 --api-token-file <json>` を渡す。
+  トークンファイルは 0600 の通常ファイル。ロールは `view` / `submit` / `admin`。
+  `GET /healthz` 以外は `Authorization: Bearer <token>` が必要。非ループバックに
+  公開する場合は `--allow-public-api` を付け、TLS はリバースプロキシで終端する。
+  Python SDK は `sdk/python`（`pip install -e sdk/python`）。
+- 通知: `--notify-webhook <Slack 互換 URL>` / `--notify-email <addr>` /
+  `--notify-on success,failure`。webhook は `text` と構造化フィールドを含む JSON。
+  配送結果は `audit_log` の `notify` に残る。通知失敗はジョブ状態を変えない。
+- 依存: `spec.dependsOn: [定義ID...]` はその定義の最新ジョブが `A` かつ exit 0 に
+  なるまで待つ。`spec.after: ["<job-id>"]` は明示ジョブを待つ。待機理由は
+  `jobqtop explain <id>` に出る。失敗した親は自動再実行されない。
+- 再開: 一時エラー（timeout / lease 切れなど）の再試行は `resume_step` から実行し、
+  完了済みステップを繰り返さない。非ゼロ終了は従来どおり恒久失敗で、再試行しない。
+- secret: `jobqd --secrets-dir ~/.config/jobque/secrets`（0700）を指定し、YAML の
+  `steps[].secrets` に `環境変数名: ファイル名` を書く。値は実行時に読み、DB には
+  参照だけを残す。ファイルは 0600・通常ファイル（symlink 不可）。Vault/SOPS は
+  外部エージェントがこのディレクトリへ書き出す。
+- 公平性: `--max-running-per-owner N` は owner ごとの `R`/`S` を N 件に制限する。
+  `--max-active-per-owner N` は `Q`/`W`/`T`/`R`/`S` の合計を提出時に制限し、
+  超過するアレイは全体が拒否される。どちらも 0（既定）は無制限。

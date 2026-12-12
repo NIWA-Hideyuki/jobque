@@ -1,0 +1,5 @@
+[
+  {"name": "ci", "token": "replace-with-at-least-32-random-characters", "role": "submit"},
+  {"name": "dashboard", "token": "replace-with-another-long-random-token", "role": "view"},
+  {"name": "admin", "token": "replace-with-a-third-long-random-token", "role": "admin"}
+]

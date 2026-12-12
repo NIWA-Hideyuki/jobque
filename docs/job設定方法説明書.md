@@ -3,15 +3,15 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque ジョブ定義 YAML 設定方法 |
-| バージョン | 0.13.6（`src/model.rs` の `VERSION` と一致） |
-| 作成日 / 改訂 | 2026-12-05 / 2026-12-10（0.13.6 改訂） |
+| バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
+| 作成日 / 改訂 | 2026-12-05 / 2026-12-12（0.14.0 改訂） |
 | ステータス | 現行（実装済み動作に基づく） |
-| 対象 | 単一ホストで動く jobque 0.13.6（`jobqd` / `jobqtop`） |
+| 対象 | 単一ホストで動く jobque 0.14.0（`jobqd` / `jobqtop`） |
 | 関連資料 | `docs/実装仕様.md` §3、`docs/jobque使用手引書.md` §5.3、`examples/defs/` |
 
 この文書は、ジョブ定義 YAML の書き方を、実務で迷いやすい点（パスの意味、検証と投入の違い、データの受け渡し、例の意図）を軸にまとめたものです。検証の厳密な順序や内部実装は `docs/実装仕様.md` §3 を参照してください。動作確認済みの定義は `examples/defs/` にあります。
 
-> 重要: この文書は jobque 0.13.6 の現行実装に合わせています。バージョンが変わったら、制限値とエラーメッセージを実装で確認してください。
+> 重要: この文書は jobque 0.14.0 の現行実装に合わせています。バージョンが変わったら、制限値とエラーメッセージを実装で確認してください。
 
 ## 1. DSN（Data Source Name）と論理パス（最初に読む）
 
@@ -159,7 +159,9 @@ spec:
 | --- | --- | --- | --- | --- |
 | `class` | string | `batch` | | `queues` に登録済みのクラス名。未登録は検証エラー。 |
 | `priority` | integer | 0 | | 基本優先度。実効優先度は `priority + min(5, 待機秒/60)`。 |
-| `retryLimit` | integer 0..100 | 0 | | 初回を除く最大再試行回数（一時的失敗のみ。非ゼロ終了は再試行しない）。0 は再試行しない。 |
+| `retryLimit` | integer 0..100 | 0 | | 初回を除く最大再試行回数（一時的失敗のみ。非ゼロ終了は再試行しない）。再試行は失敗ステップから再開する（0.14.0）。0 は再試行しない。 |
+| `dependsOn` | array | | 空 | 定義 ID の配列。その定義の最新ジョブが成功するまで待つ（0.14.0）。 |
+| `after` | array | | 空 | ジョブ ID の配列。指定ジョブが成功するまで待つ（0.14.0）。 |
 | `timeoutSeconds` | integer 0..2592000 | 0（無制限） | | 各ステップの実行時間の上限。0 は無制限（§13.1 参照）。 |
 | `executionTime` | RFC3339 文字列 | なし | | 未来なら `W`（遅延待ち）。`schedule` と併用不可。書式は検証されない（§13 参照）。 |
 | `rerunable` | boolean | true | | ジョブに記録される再実行可否フラグ。現行では再実行の制限には使われない（§13 参照）。 |
@@ -177,13 +179,16 @@ spec:
 
 - `executionTime` と `schedule` は併用できません（`spec` に対するエラー）。
 - `service: true` に `ports` は必須ではありません（ポートを公開しない常駐ワーカーも作れます）。`ports` があるステップは `network: bridge` が必須です。
-- `output` / `error` はコンテナ内のパスではなく、§1 の論理パス（dsn）です。`.jobque` を含むパスは拒否されます。
+- `output` / `error` はコンテナ内のパスではなく、§1 の論理パス（dsn）です。`.jobque` を含むパスは拒否されます（ジョブ ID 接尾辞 `.jobque.local` は除く）。
+- `output` / `error` / `inputs[].dsn` / `outputs[].dsn` では `{index}` `{date}` `{datetime}`
+  `{attempt}` `{job_id}` `{seq}` `{name}` `{owner}` を展開できます（0.14.0）。未知の
+  プレースホルダは投入時に拒否されます。
 - データは `inputs` / `outputs` の dsn で渡すのが基本です。`run -v` と `volumes` は名前付きボリューム専用で、ホストパスの bind mount は拒否されます。
 
 ### 4.1 標準出力・標準エラーの行き先
 
 - `output` / `error` はジョブ全体で 1 本ずつで、すべてのステップが同じファイルに追記します。ステップごとに分けたい場合は、ステップの `outputs` に dsn を宣言し、コマンド側で書き分けます。
-- どちらも未指定なら、`<allowed-root>/.jobque/scratch/<job_id>/<attempt>/stdout.log`（stderr は `stderr.log`）に入り、完了時に削除されます。残したい場合は必ず `output` / `error` を指定します。
+- どちらも未指定なら、`<allowed-root>/.jobque/scratch/<job_id>/work/stdout.log`（stderr は `stderr.log`）に入り、完了時に削除されます。残したい場合は必ず `output` / `error` を指定します。
 - `join: oe` を指定すると、stderr は `output` と同じファイルに書かれます（`error` は無視）。`oe` 以外の値や省略時は別ファイルです。
 - ファイルは実行時に jobqd が親ディレクトリごと作成し、0600 で開きます。投入時には作られません。読み取り専用の `outputs`（`disp` 省略または `SHR`）は既存ファイルをマウントするだけで、新しいファイルは作りません。
 
@@ -203,6 +208,7 @@ spec:
 | `environment` | map | | 空 | 環境変数。最大 100 項目。 |
 | `inputs` | array | | 空 | 読み取り専用のデータ。最大 64 個。 |
 | `outputs` | array | | 空 | データ出力。`disp` で書き込み可を指定。最大 64 個。 |
+| `secrets` | map | | 空 | 環境変数名 → `--secrets-dir` 配下のファイル名。値は実行時に読み、DB には参照だけを保存。最大 32 個。 |
 | `ports` | array | | 空 | ポート公開。最大 64 個。`service` では任意。 |
 | `condition` | string | | なし | 受け付けるが、現行実装では実行時に評価しない。 |
 
@@ -911,4 +917,4 @@ spec:
 ---
 
 改訂履歴: 2026-12-05、レビューに基づき構成を整理し、論理パス、executionTime、入力の存在、GPU、制限値の適用範囲、例の解説を修正。／2026-12-06、レビュー結果に基づき、配列インデックスの記述、executionTime の「Q=即時」の説明、非ゼロ終了の再試行の説明を修正。／同日、実装修正後の挙動（有効な過去時刻は実行、不正値は Q のまま、非ゼロ終了は再試行しない、相対 --allowed-root はクリーンに失敗）を反映。／2026-12-08、`steps[].volumes` フィールド（名前付きボリューム）を追加し、0.9.0 の実装に合わせて改訂。／同日、`run --entrypoint` を追加（定義側がイメージプロファイルの entrypoint より優先、0.10.0）。／同日、`run -u`/`--user UID:GID` を追加（数値のみ、uid 0 は不可、定義側がプロファイルの user より優先、0.11.0）。／同日、jobqtop 終了時に改行を出力するよう修正（0.11.1）。／2026-12-09、`run --rm`（no-op）と `command` 省略（イメージの ENTRYPOINT / CMD を実行）を追加（0.12.0）。／同日、`run` のオプション許可リストを廃止し、docker run のオプションを検証せずそのまま渡すようにした（0.13.0）。`--rm` と `--name` だけは jobque が後ろで再指定する。／同日、image まで含む完全な `run` 行ではイメージプロファイルと `--user` を適用しないようにした（0.13.1）。／同日、`-d`/`--detach` の service 限定検証を廃止し、docker と同じくそのまま渡すようにした（0.13.2）。／同日、`-d`/`-itd` を書いた定義を service ジョブとして扱うようにした（0.13.3）。／同日、image まで含む完全な `run` 行では jobque の隔離フラグ（`--user`/`--cap-drop`/`--security-opt`）を付けないようにした（0.13.4）。／同日、`run` のフラグ注入対策として危険な docker オプション（`--privileged`、`--ne
-twork host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。
+twork host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。／2026-12-12、DSN テンプレート（`{index}` / `{date}` / `{attempt}` など）、`dependsOn` / `after`、失敗ステップからの再開、per-owner クォータ（`--max-running-per-owner` / `--max-active-per-owner`）を追加（0.14.0）。

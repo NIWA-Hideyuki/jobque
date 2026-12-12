@@ -14,7 +14,8 @@ use crate::docker_run;
 use crate::model::*;
 use crate::policy::{ImageProfile, SecurityPolicy};
 use crate::util::{
-    epoch_now, iso_from, iso_now, iso_to, parse_memory, resolve_logical, rotate_log,
+    epoch_now, expand_dsn_template, iso_from, iso_now, iso_to, parse_memory, resolve_logical,
+    rotate_log, DsnVars,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -36,6 +37,14 @@ pub struct RunnerConfig {
     /// is only honoured when exactly "1" and is intended for isolated tests.
     pub allow_local: bool,
     pub policy: Arc<SecurityPolicy>,
+    /// Terminal-state notification channels (empty = disabled).
+    pub notify_webhook: Option<String>,
+    pub notify_email: Option<String>,
+    /// Events that trigger a notification: "success" and/or "failure".
+    pub notify_on: Vec<String>,
+    /// Directory holding secret files. `steps[].secrets` values are file names
+    /// under this directory, read at execution time. None disables secrets.
+    pub secrets_dir: Option<String>,
 }
 impl RunnerConfig {
     pub fn new(allowed_root: &str) -> Self {
@@ -49,6 +58,10 @@ impl RunnerConfig {
                 .map(|v| v == "1")
                 .unwrap_or(false),
             policy: Arc::new(SecurityPolicy::default()),
+            notify_webhook: None,
+            notify_email: None,
+            notify_on: vec!["failure".into()],
+            secrets_dir: None,
         }
     }
 
@@ -63,8 +76,11 @@ fn scratch_root(cfg: &RunnerConfig) -> PathBuf {
         .join(".jobque")
         .join("scratch")
 }
-fn scratch_dir(cfg: &RunnerConfig, job_id: &str, attempt: i64) -> PathBuf {
-    scratch_root(cfg).join(job_id).join(attempt.to_string())
+fn scratch_dir(cfg: &RunnerConfig, job_id: &str, _attempt: i64) -> PathBuf {
+    // One work directory per job. A transient retry resumes at the failed step
+    // and must keep the files earlier steps produced (checkpoint/resume); the
+    // attempt number only survives in the container name and env var.
+    scratch_root(cfg).join(job_id).join("work")
 }
 
 pub fn remove_scratch(cfg: &RunnerConfig, job_id: &str, attempt: Option<i64>) {
@@ -235,6 +251,55 @@ fn prepare_dsn(cfg: &RunnerConfig, logical: &str, write: bool) -> Result<PathBuf
 }
 
 /// Prepare this attempt's scratch directory with mode 0700 and verification.
+/// Read one secret file. The reference is re-validated at execution time (the
+/// DB row is not trusted), the file must be a regular 0600-capable file with no
+/// symlink, and the value never reaches an audit row.
+fn load_secret(cfg: &RunnerConfig, reference: &str) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    crate::yaml::validate_secret_ref(reference)?;
+    let dir = cfg
+        .secrets_dir
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| "secrets are not configured (jobqd --secrets-dir)".to_string())?;
+    let dir = PathBuf::from(dir);
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("secrets dir {}: {}", dir.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("secrets dir {} must be a real directory", dir.display()));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!("secrets dir {} must be 0700", dir.display()));
+    }
+    let path = dir.join(reference);
+    let fmeta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("secret {}: {}", reference, e))?;
+    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+        return Err(format!("secret {} must be a regular file", reference));
+    }
+    if fmeta.len() > 64 * 1024 {
+        return Err(format!("secret {} is too large (max 64 KiB)", reference));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("secret {}: {}", reference, e))?;
+    let mut value = String::new();
+    f.read_to_string(&mut value)
+        .map_err(|e| format!("secret {}: not UTF-8: {}", reference, e))?;
+    while value.ends_with('\n') || value.ends_with('\r') {
+        value.pop();
+    }
+    if value.contains('\0') {
+        return Err(format!("secret {} contains NUL", reference));
+    }
+    Ok(value)
+}
+
 fn prepare_scratch(cfg: &RunnerConfig, job_id: &str, attempt: i64) -> Result<PathBuf> {
     let sd = scratch_dir(cfg, job_id, attempt);
     let root = canonical_root(cfg)?;
@@ -278,6 +343,35 @@ fn cleanup_container(cfg: &RunnerConfig, child_id: &str, name: &str) {
     if !name.is_empty() && name != child_id {
         force_remove_container(cfg, name);
     }
+}
+
+/// Cancel a job through one shared path used by the UDS control channel and
+/// the HTTP API. A terminal job is refused; a running container is stopped
+/// before the state moves to E.
+pub fn kill_job(db: &Db, cfg: &RunnerConfig, id: &str, actor: &str) -> Result<()> {
+    let job = db
+        .get_job(id)?
+        .ok_or_else(|| format!("no such job: {}", id))?;
+    if job.state.is_terminal() {
+        return Err(format!("job {} is already {}", id, job.state));
+    }
+    if let Some(cid) = job.container_id.as_deref().filter(|c| !c.is_empty()) {
+        let _ = container_stop(cfg, cid);
+    }
+    set_fields(
+        db,
+        id,
+        &[
+            ("state", "E".into()),
+            ("finished_at", iso_now()),
+            ("container_id", "".into()),
+            ("lease_expires_at", "".into()),
+        ],
+    );
+    // The container is already stopped, so no step can still be writing here.
+    remove_scratch(cfg, id, None);
+    audit(db, "kill", id, &serde_json::json!({"actor": actor}).to_string());
+    Ok(())
 }
 
 pub fn container_stop(cfg: &RunnerConfig, id: &str) -> Result<()> {
@@ -411,10 +505,10 @@ fn fail(
     outcome: Outcome,
     reason: &str,
     exit_status: i64,
+    step_index: usize,
 ) -> Result<()> {
     let now = iso_now();
     let retries_left = job.retry_limit - (job.attempt - 1);
-    remove_scratch(cfg, &job.job_id, Some(job.attempt));
     set_fields(
         db,
         &job.job_id,
@@ -444,6 +538,7 @@ fn fail(
                 ("execution_time", retry_at),
                 ("started_at", "".into()),
                 ("attempt", (job.attempt + 1).to_string()),
+                ("resume_step", step_index.to_string()),
             ],
         );
         audit(
@@ -459,8 +554,13 @@ fn fail(
             db,
             "fail_final",
             &job.job_id,
-            &serde_json::json!({"reason": reason}).to_string(),
+            &serde_json::json!({"reason": reason, "step": step_index}).to_string(),
         );
+        let mut terminal = job.clone();
+        terminal.state = JobState::A;
+        terminal.exit_status = Some(exit_status);
+        terminal.finished_at = Some(now);
+        let _ = crate::notify::dispatch(db, cfg, &terminal, false, reason);
         array_failfast(db, job);
     }
     Ok(())
@@ -484,6 +584,11 @@ fn succeed(db: &Db, cfg: &RunnerConfig, job: &Job) {
     remove_scratch(cfg, &job.job_id, None);
     set_fields(db, &job.job_id, &[("state", "A".into())]);
     audit(db, "archive", &job.job_id, "{}");
+    let mut terminal = job.clone();
+    terminal.state = JobState::A;
+    terminal.exit_status = Some(0);
+    terminal.finished_at = Some(now);
+    let _ = crate::notify::dispatch(db, cfg, &terminal, true, "");
 }
 
 /// Docker arguments for the container entrypoint.
@@ -569,27 +674,39 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
         Vec::new()
     };
     if let Err(e) = cfg.policy.validate_steps(&job.steps, &extra) {
-        return fail(db, cfg, &job, Outcome::Permanent, &e, 1);
+        return fail(db, cfg, &job, Outcome::Permanent, &e, 1, 0);
     }
     let uid = cfg.policy.container_uid;
     let gid = cfg.policy.container_gid;
     let join = job.join_mode.as_deref() == Some("oe");
+    // DSN templates are expanded per attempt. {date}/{datetime} are evaluated
+    // now, so a retry after midnight writes into the new day's directory.
+    let vars = DsnVars {
+        job_id: &job.job_id,
+        seq: job.seq,
+        name: &job.job_name,
+        owner: &job.owner,
+        attempt: job.attempt,
+        array_index: job.array_index,
+    };
     let out_path = job
         .output_path
-        .clone()
+        .as_deref()
+        .map(|p| expand_dsn_template(p, &vars))
         .unwrap_or_else(|| sd.join("stdout.log").to_string_lossy().to_string());
     let err_path = if join {
         out_path.clone()
     } else {
         job.error_path
-            .clone()
+            .as_deref()
+            .map(|p| expand_dsn_template(p, &vars))
             .unwrap_or_else(|| sd.join("stderr.log").to_string_lossy().to_string())
     };
     let out_real = match prepare_dsn(cfg, &out_path, true) {
         Ok(p) => p,
         Err(e) => {
             let reason = format!("output path {}: {}", out_path, e);
-            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1, 0);
         }
     };
     let err_real = if join {
@@ -599,12 +716,20 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
             Ok(p) => p,
             Err(e) => {
                 let reason = format!("error path {}: {}", err_path, e);
-                return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+                return fail(db, cfg, &job, Outcome::Permanent, &reason, 1, 0);
             }
         }
     };
 
-    for (si, step) in job.steps.clone().iter().enumerate() {
+    // Checkpoint/resume: steps before resume_step already completed in an
+    // earlier attempt and must not run again. A stale index (e.g. the definition
+    // shrank) falls back to a full run rather than skipping everything.
+    let start_step = if job.resume_step > 0 && (job.resume_step as usize) < job.steps.len() {
+        job.resume_step as usize
+    } else {
+        0
+    };
+    for (si, step) in job.steps.clone().iter().enumerate().skip(start_step) {
         let workdir = if step.working_dir.is_empty() {
             "/work".to_string()
         } else {
@@ -620,16 +745,38 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
         let mut mounts: Vec<(PathBuf, String, bool)> = Vec::new();
         for d in step.inputs.iter().chain(step.outputs.iter()) {
             let write = d.disp.map(|x| x.writable()).unwrap_or(false);
-            let real = match prepare_dsn(cfg, &d.dsn, write) {
+            let logical = expand_dsn_template(&d.dsn, &vars);
+            let real = match prepare_dsn(cfg, &logical, write) {
                 Ok(p) => p,
                 Err(e) => {
-                    let reason = format!("step {} dsn {}: {}", step.name, d.dsn, e);
-                    return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+                    let reason = format!("step {} dsn {}: {}", step.name, logical, e);
+                    return fail(db, cfg, &job, Outcome::Permanent, &reason, 1, si);
                 }
             };
-            mounts.push((real, d.dsn.clone(), !write));
+            mounts.push((real, logical, !write));
         }
         let mut env = job.environment.clone();
+        for (key, reference) in &step.secrets {
+            if key.is_empty()
+                || key.to_ascii_uppercase().starts_with("JOBQUE_")
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return fail(
+                    db, cfg, &job, Outcome::Permanent,
+                    &format!("step {}: invalid secret env key {}", step.name, key), 1, si,
+                );
+            }
+            let value = match load_secret(cfg, reference) {
+                Ok(v) => v,
+                Err(e) => {
+                    return fail(
+                        db, cfg, &job, Outcome::Permanent,
+                        &format!("step {} secret {}: {}", step.name, key, e), 1, si,
+                    )
+                }
+            };
+            env.insert(key.clone(), value);
+        }
         let argv: Vec<String>;
         let mut command: Command;
         // A non-detached job that asks for both -i and -t needs a pty on the
@@ -844,6 +991,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                         Outcome::Permanent,
                         &format!("step {}: pty for -it: {}", step.name, e),
                         1,
+                        si,
                     );
                 }
             }
@@ -853,7 +1001,8 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
             Ok(c) => c,
             Err(e) => {
                 cleanup_container(cfg, "", &container_name);
-                return Err(format!("spawn step {}: {}", si, e));
+                let reason = format!("spawn step {}: {}", si, e);
+                return fail(db, cfg, &job, Outcome::Permanent, &reason, -1, si);
             }
         });
         let mut child_id = String::new();
@@ -874,6 +1023,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                     Outcome::Permanent,
                     &format!("docker run failed: {}", err.trim()),
                     -1,
+                    si,
                 );
             }
             set_fields(db, job_id, &[("container_id", child_id.clone())]);
@@ -905,7 +1055,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                     if let Some(c) = child.as_mut() {
                         let _ = c.kill();
                     }
-                    return fail(db, cfg, &job, Outcome::Transient, "timeout exceeded", -1);
+                    return fail(db, cfg, &job, Outcome::Transient, "timeout exceeded", -1, si);
                 }
             }
             if !paused {
@@ -915,7 +1065,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                         if let Some(c) = child.as_mut() {
                             let _ = c.kill();
                         }
-                        return fail(db, cfg, &job, Outcome::Transient, "lease expired", -1);
+                        return fail(db, cfg, &job, Outcome::Transient, "lease expired", -1, si);
                     }
                 }
             }
@@ -945,6 +1095,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                                 Outcome::Transient,
                                 "service container exited unexpectedly",
                                 -1,
+                                si,
                             );
                         }
                         break s.success();
@@ -953,7 +1104,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                     Err(e) => {
                         let r = format!("wait: {}", e);
                         cleanup_container(cfg, &child_id, &container_name);
-                        return fail(db, cfg, &job, classify(&r), &r, -1);
+                        return fail(db, cfg, &job, classify(&r), &r, -1, si);
                     }
                 }
             } else if job.service && !child_id.is_empty() && !container_exists(cfg, &child_id) {
@@ -965,6 +1116,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                     Outcome::Transient,
                     "service container exited unexpectedly",
                     -1,
+                    si,
                 );
             }
         };
@@ -983,8 +1135,10 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                 detail
             };
             cleanup_container(cfg, &child_id, &container_name);
-            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1);
+            return fail(db, cfg, &job, Outcome::Permanent, &reason, 1, si);
         }
+        // Checkpoint: only after the step truly succeeded may a retry skip it.
+        set_fields(db, job_id, &[("resume_step", (si + 1).to_string())]);
     }
     succeed(db, cfg, &job);
     Ok(())
@@ -1090,7 +1244,7 @@ pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
             if !id.is_empty() {
                 let _ = container_stop(cfg, &id);
             }
-            fail(db, cfg, j, Outcome::Transient, "stale lease on restart", -1)?;
+            fail(db, cfg, j, Outcome::Transient, "stale lease on restart", -1, j.resume_step.max(0) as usize)?;
         }
     }
 
@@ -1153,6 +1307,10 @@ pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
                         .as_deref()
                         .map(|c| !c.is_empty() && container_exists(cfg, c))
                         .unwrap_or(false)
+            }) || jobs.iter().any(|j| {
+                j.job_id == id
+                    && j.resume_step > 0
+                    && matches!(j.state, JobState::Q | JobState::W | JobState::T | JobState::E)
             });
             if !keep {
                 remove_scratch(cfg, &id, None);
@@ -1272,6 +1430,30 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn secret_files_are_read_and_symlinks_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = temp_root("secret-root");
+        let dir = root.join("secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let f = dir.join("token");
+        std::fs::write(&f, "value\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = RunnerConfig::new(&root.to_string_lossy());
+        cfg.secrets_dir = Some(dir.to_string_lossy().to_string());
+        assert_eq!(load_secret(&cfg, "token").unwrap(), "value");
+        assert!(load_secret(&cfg, "missing").is_err());
+        assert!(load_secret(&cfg, "../token").is_err());
+        let link = dir.join("link");
+        symlink(&f, &link).unwrap();
+        assert!(load_secret(&cfg, "link").is_err());
+        // A world-readable secrets directory is refused.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load_secret(&cfg, "token").is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "jobque"
-version = "0.13.6"
+version = "0.14.0"
 edition = "2021"
 description = "jobque job queue system, Rust port"
 license = "Apache-2.0"

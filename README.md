@@ -1,5 +1,7 @@
 # jobque (Rust port)
 
+English README: [README.en.md](README.en.md)
+
 jobque ジョブキューシステムの Rust 実装。設計と仕様は `docs/実装仕様.md` を参照。`jobque-core` ライブラリ + 3 バイナリで構成する。
 
 ## 用語: DSN（Data Source Name）
@@ -39,6 +41,23 @@ Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で相�
 `output_path`, `error_path`, `join_mode`, `service`。定期リトライの発効時刻は `execution_time` を
 `T` 状態のバックオフ締切として再利用する（スキーマ変更を増やさないため）。
 
+## 0.14 の追加機能
+
+- HTTP API（`--http-listen` + `--api-token-file`）と Python SDK（`sdk/python`）。
+  トークンは `view` / `submit` / `admin` のロールを持つ。
+- 終端通知: Slack 互換 webhook / `sendmail` メール。`--notify-on success,failure`。
+- `dependsOn`（定義の最新実行が成功するまで待つ）と `after`（ジョブ ID 指定）。
+- DSN テンプレート: `{index}` `{date}` `{datetime}` `{attempt}` `{job_id}` `{seq}`
+  `{name}` `{owner}`。`output` / `error` / `inputs` / `outputs` で使える。
+- ステップ単位のチェックポイント再開。一時エラーの再試行は失敗ステップから実行し、
+  scratch を保持する。
+- 静的 musl tarball（`make dist`）と Docker イメージ（`Dockerfile` / `make docker-build`）。
+- per-owner クォータ: `--max-running-per-owner`（実行中）と
+  `--max-active-per-owner`（実行中＋待ち）。1 人の大量アレイが全体を埋めるのを防ぐ。
+- secret ファイル注入: `steps[].secrets` で環境変数 → `--secrets-dir` 配下の
+  ファイル名を指定。DB には参照だけを保存し、値は実行時に読む。
+- 回帰: `tests/e2e_api.sh`（API、SDK、ロール、テンプレート、依存、再開、通知）。
+
 ## 使い方
 
 ```sh
@@ -75,7 +94,7 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 
 | 検証 | コマンド | 結果 |
 | --- | --- | --- |
-| 単体/結合テスト | `cargo test` | 54 (lib) + 2 (jobqtop) + 14 (integration) = 70 全通過 |
+| 単体/結合テスト | `cargo test` | 64 (lib) + 2 (jobqtop) + 18 (integration) = 84 全通過 |
 | 通常フロー | `bash tests/e2e.sh` | Q→R→A、stdout/stderr への DSN（allowed-root 配下の論理パス）書込み、監査 4 行、UDS PING、メトリクス、0600 バックアップを確認 |
 | UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→E を実 DB で確認 |
 | Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・ホスト bind mount）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
@@ -88,13 +107,14 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 | 文書適合性 | `bash tests/e2e_conformance.sh` | restore 安全性、`explain --dry-run`、検証ルール、永続エラーの非リトライ、v_job_timeline を確認 |
 | セキュリティ | `bash tests/security_e2e.sh` | イメージ注入・symlink 脱出・UDS 停止・権限モード・local runner ゲートを確認 |
 | サービス | `bash tests/e2e_service.sh` | 実コンテナの公開ポートへ HTTP 200、UDS KILL 後のクリーンアップを確認 |
+| API/SDK/通知 | `bash tests/e2e_api.sh` | トークンロール、SDK の submit/wait、`{index}`/`{date}`、`dependsOn`、失敗ステップ再開、secret 注入（DB 非保存）、webhook の success/failure を確認 |
 
 結合テストは実 SQLite ファイルに対して array 展開、WRR 重み（urgent=3 が 3 回連続）、
 エージング上限、永続エラー即 A／一時エラー retry→A、アレイ fail-fast、定期サブミット発効、スキーマ拒否を検証する。
 
 配備は `make install DESTDIR=/tmp/stage PREFIX=...` のステージングでも実 DB を触らずに動作し、
 unit のパス置換と 0600 権限を確認済み。既存 DB に対しては `init_schema()` が
-`output_path` / `error_path` / `join_mode` / `service` の 4 列を `ALTER TABLE` で追加する
+`output_path` / `error_path` / `join_mode` / `service` / `resume_step` / `deps` の 6 列を `ALTER TABLE` で追加する
 （既存の jobs / queues / audit_log は保持、実 DB で動作確認済み）。
 
 ## 仕様との差分・未実装（率直な記載）
@@ -116,6 +136,10 @@ unit のパス置換と 0600 権限を確認済み。既存 DB に対しては `
   設定可能なワーカープールは持たない。
 - WRR カーソルの `--persist-cursor` は cursor/credit/credit_cls を `meta` に保存する
 。
+- HTTP API はループバック既定。非ループバックは `--allow-public-api` が必要で、TLS は
+  リバースプロキシで終端する。チームの別 UID 利用者は UDS ではなく API を使う。
+- per-owner クォータ、secret 注入、Web UI、成果物リネージ、Postgres/リモートワーカー、
+  executor プラグイン、OTel export は未実装（P1/P2）。
 - コンテナ UID は既定でデーモン UID（非 root 必須）。別 UID へのマッピングは Linux の chown 制約上、デーモン権限での運用に依存する。
 
 ## ライセンス

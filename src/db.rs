@@ -12,7 +12,7 @@ use crate::util::{iso_now, home_expand};
 pub type Result<T> = std::result::Result<T, String>;
 
 const SCHEMA: &[&str] = &[
-"CREATE TABLE IF NOT EXISTS jobs ( job_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, job_name TEXT NOT NULL, owner TEXT NOT NULL, owner_uid INTEGER NOT NULL, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, execution_time TEXT, lease_expires_at TEXT, timeout_seconds INTEGER, suspended_at TEXT, submitted_at TEXT NOT NULL, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, worker_pid INTEGER, container_id TEXT, attempt INTEGER NOT NULL DEFAULT 1, resources_cpu INTEGER NOT NULL DEFAULT 0, resources_memory TEXT, resources_gpu INTEGER NOT NULL DEFAULT 0, rerunable INTEGER NOT NULL DEFAULT 1, retry_limit INTEGER NOT NULL DEFAULT 0, hold_types TEXT, exit_status INTEGER, environment TEXT NOT NULL DEFAULT '{}', steps TEXT NOT NULL, working_dir TEXT NOT NULL DEFAULT '/work', output_path TEXT, error_path TEXT, join_mode TEXT, service INTEGER NOT NULL DEFAULT 0, definition_id TEXT, trigger TEXT NOT NULL CHECK(trigger IN ('manual','schedule')), schedule_run INTEGER, array_id TEXT, array_index INTEGER)",
+"CREATE TABLE IF NOT EXISTS jobs ( job_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, job_name TEXT NOT NULL, owner TEXT NOT NULL, owner_uid INTEGER NOT NULL, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, execution_time TEXT, lease_expires_at TEXT, timeout_seconds INTEGER, suspended_at TEXT, submitted_at TEXT NOT NULL, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, worker_pid INTEGER, container_id TEXT, attempt INTEGER NOT NULL DEFAULT 1, resume_step INTEGER NOT NULL DEFAULT 0, deps TEXT NOT NULL DEFAULT '[]', resources_cpu INTEGER NOT NULL DEFAULT 0, resources_memory TEXT, resources_gpu INTEGER NOT NULL DEFAULT 0, rerunable INTEGER NOT NULL DEFAULT 1, retry_limit INTEGER NOT NULL DEFAULT 0, hold_types TEXT, exit_status INTEGER, environment TEXT NOT NULL DEFAULT '{}', steps TEXT NOT NULL, working_dir TEXT NOT NULL DEFAULT '/work', output_path TEXT, error_path TEXT, join_mode TEXT, service INTEGER NOT NULL DEFAULT 0, definition_id TEXT, trigger TEXT NOT NULL CHECK(trigger IN ('manual','schedule')), schedule_run INTEGER, array_id TEXT, array_index INTEGER)",
 "CREATE INDEX IF NOT EXISTS idx_jobs_state_class ON jobs(state,class)",
 "CREATE INDEX IF NOT EXISTS idx_jobs_def_state ON jobs(definition_id,state)",
 "CREATE TABLE IF NOT EXISTS queues ( class TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL, weight INTEGER NOT NULL DEFAULT 1, description TEXT )",
@@ -41,7 +41,7 @@ const DEFAULT_CLASSES: &[(&str, i64, i64, &str)] = &[
 const JOB_FIELDS: &[&str] = &[
     "state", "execution_time", "lease_expires_at", "timeout_seconds", "suspended_at",
     "submitted_at", "queued_at", "updated_at", "started_at", "finished_at", "worker_pid",
-    "container_id", "attempt", "resources_cpu", "resources_memory", "resources_gpu",
+    "container_id", "attempt", "resume_step", "deps", "resources_cpu", "resources_memory", "resources_gpu",
     "rerunable", "retry_limit", "hold_types", "exit_status", "environment", "steps",
     "working_dir", "output_path", "error_path", "join_mode", "service", "definition_id", "trigger", "schedule_run", "array_id", "array_index",
     "priority", "owner_uid", "owner", "class", "job_name",
@@ -108,7 +108,9 @@ impl Db {
             let cols: std::collections::HashSet<String> = rows.flatten().collect();
             drop(st);
             for (col, ddl) in [("output_path", "TEXT"), ("error_path", "TEXT"),
-                               ("join_mode", "TEXT"), ("service", "INTEGER NOT NULL DEFAULT 0")] {
+                               ("join_mode", "TEXT"), ("service", "INTEGER NOT NULL DEFAULT 0"),
+                               ("resume_step", "INTEGER NOT NULL DEFAULT 0"),
+                               ("deps", "TEXT NOT NULL DEFAULT '[]'")] {
                 if !cols.contains(col) {
                     c.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {} {}", col, ddl))
                         .map_err(|e| format!("migrate {}: {}", col, e))?;
@@ -202,6 +204,8 @@ impl Db {
             updated_at: r.get("updated_at")?, started_at: r.get("started_at")?,
             finished_at: r.get("finished_at")?, worker_pid: r.get("worker_pid")?,
             container_id: r.get("container_id")?, attempt: r.get("attempt")?,
+            resume_step: r.get("resume_step")?,
+            deps: serde_json::from_str(&r.get::<_, String>("deps").unwrap_or_else(|_| "[]".into())).unwrap_or_default(),
             resources_cpu: r.get("resources_cpu")?, resources_memory: r.get("resources_memory")?,
             resources_gpu: r.get("resources_gpu")?, rerunable: r.get::<_, i64>("rerunable")? != 0,
             retry_limit: r.get("retry_limit")?,
@@ -218,7 +222,7 @@ impl Db {
         })
     }
 
-    const JOB_COLS: &'static str = "job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index";
+    const JOB_COLS: &'static str = "job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index";
 
     pub fn get_job(&self, id: &str) -> Result<Option<Job>> {
         let c = self.conn.lock().unwrap();
@@ -255,12 +259,14 @@ impl Db {
     }
 
     pub fn insert_job_tx(c: &Connection, j: &Job) -> Result<()> {
-        c.execute("INSERT INTO jobs (job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39)",
+        c.execute("INSERT INTO jobs (job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41)",
             params![
                 j.job_id, j.seq, j.job_name, j.owner, j.owner_uid as i64, j.class, j.priority,
                 j.state.code(), j.execution_time, j.lease_expires_at, j.timeout_seconds, j.suspended_at,
                 j.submitted_at, j.queued_at, j.updated_at, j.started_at, j.finished_at, j.worker_pid,
-                j.container_id, j.attempt, j.resources_cpu, j.resources_memory, j.resources_gpu,
+                j.container_id, j.attempt, j.resume_step,
+                serde_json::to_string(&j.deps).unwrap_or_else(|_| "[]".into()),
+                j.resources_cpu, j.resources_memory, j.resources_gpu,
                 j.rerunable as i64, j.retry_limit,
                 serde_json::to_string(&j.hold_types).unwrap_or_else(|_| "[]".into()),
                 j.exit_status, serde_json::to_string(&j.environment).unwrap_or_else(|_| "{}".into()),

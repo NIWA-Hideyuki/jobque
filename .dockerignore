@@ -1,0 +1,12 @@
+/target/
+/.git/
+/.github/
+/tests/
+/docs/
+/sdk/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.log

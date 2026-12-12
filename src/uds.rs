@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::db::Db;
 use crate::exec::{self, RunnerConfig};
-use crate::util::{home_expand, iso_now};
+use crate::util::home_expand;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -56,16 +56,13 @@ fn handle_authed(cmd: &str, uid: u32, ctx: &UdsCtx) -> String {
         "WAKE" => { ctx.wake.store(true, Ordering::SeqCst); "OK wake".into() }
         "KILL" => {
             if job_id.is_empty() { return "ERR missing job id".into(); }
-            match ctx.db.get_job(job_id) {
-                Ok(Some(j)) => {
-                    if let Some(cid) = j.container_id.clone() { let _ = exec::container_stop(&ctx.cfg, &cid); }
-                    let now = iso_now();
-                    let _ = ctx.db.set_fields(job_id, &[("state", "E".into()), ("finished_at", now), ("container_id", "".into())]);
-                    let _ = ctx.db.audit("user", "kill", "jobs", job_id, "{}");
+            let actor = if is_admin { "admin" } else { "user" };
+            match exec::kill_job(&ctx.db, &ctx.cfg, job_id, actor) {
+                Ok(()) => {
                     ctx.wake.store(true, Ordering::SeqCst);
                     "OK killed".into()
                 }
-                _ => "ERR no such job".into(),
+                Err(e) => format!("ERR {}", e),
             }
         }
         "PAUSE" | "RESUME" => {

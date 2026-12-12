@@ -439,3 +439,156 @@ fn local_runner_requires_explicit_opt_in() {
     assert!(err.contains("local runner disabled"), "unexpected error: {err}");
     assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().state, JobState::R);
 }
+
+
+#[test]
+fn dependency_blocks_dispatch_until_parent_archives_successfully() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: parent }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let child = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: child }
+spec:
+  dependsOn: [parent]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d,
+        &parent,
+        &SubmitOpts { definition_id: Some("parent"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    let cids = submit::submit_spec(
+        &d,
+        &child,
+        &SubmitOpts { definition_id: Some("child"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    let child_job = d.get_job(&cids[0]).unwrap().unwrap();
+    {
+        let conn = d.reader();
+        let reason = sched::dependency_block(&conn, &child_job).unwrap();
+        assert!(reason.unwrap().contains("waiting for definition parent"));
+    }
+    let mut sched_state = Scheduler::default();
+    let first = sched::dequeue_one(&d, &mut sched_state).unwrap().expect("parent dispatches");
+    assert_eq!(first.job_id, pids[0]);
+    // Parent is running, not archived: the child must stay queued.
+    assert!(sched::dequeue_one(&d, &mut sched_state).unwrap().is_none());
+    d.set_fields(&pids[0], &[("state", "A".into()), ("exit_status", "0".into())]).unwrap();
+    let next = sched::dequeue_one(&d, &mut sched_state).unwrap().expect("child dispatches after parent");
+    assert_eq!(next.job_id, cids[0]);
+}
+
+#[test]
+fn dependency_on_failed_parent_keeps_child_queued() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: parent-fail }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let child = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: child-wait }
+spec:
+  dependsOn: [parent-fail]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d, &parent,
+        &SubmitOpts { definition_id: Some("parent-fail"), actor: "test", ..Default::default() },
+    ).unwrap();
+    let cids = submit::submit_spec(
+        &d, &child,
+        &SubmitOpts { definition_id: Some("child-wait"), actor: "test", ..Default::default() },
+    ).unwrap();
+    d.set_fields(&pids[0], &[("state", "A".into()), ("exit_status", "2".into())]).unwrap();
+    let mut sched_state = Scheduler::default();
+    assert!(sched::dequeue_one(&d, &mut sched_state).unwrap().is_none());
+    let cj = d.get_job(&cids[0]).unwrap().unwrap();
+    let conn = d.reader();
+    assert!(sched::dependency_block(&conn, &cj).unwrap().unwrap().contains("exit=2"));
+}
+
+
+#[test]
+fn per_owner_running_quota_blocks_a_flood() {
+    let d = db();
+    let s = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: quota-run }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let ids = submit::submit_spec_as(
+        &d, &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+        "alice", 1000,
+    ).unwrap();
+    let ids2 = submit::submit_spec_as(
+        &d, &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+        "alice", 1000,
+    ).unwrap();
+    let mut sched_state = Scheduler { max_running_per_owner: 1, ..Default::default() };
+    assert!(sched::dequeue_one(&d, &mut sched_state).unwrap().is_some());
+    assert!(sched::dequeue_one(&d, &mut sched_state).unwrap().is_none());
+    let second = d.get_job(&ids2[0]).unwrap().unwrap();
+    let conn = d.reader();
+    assert!(sched::owner_quota_block(&conn, &second, &sched_state).unwrap().unwrap().contains("max_running_per_owner"));
+    let _ = ids;
+}
+
+#[test]
+fn per_owner_queued_quota_is_enforced_at_submission() {
+    let d = db();
+    d.meta_set("max_active_per_owner", "1").unwrap();
+    let s = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: quota-queue }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    submit::submit_spec_as(
+        &d, &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+        "bob", 1000,
+    ).unwrap();
+    let e = submit::submit_spec_as(
+        &d, &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+        "bob", 1000,
+    ).unwrap_err();
+    assert!(e.contains("max_active_per_owner"), "{}", e);
+    // Another owner still has room.
+    submit::submit_spec_as(
+        &d, &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+        "carol", 1000,
+    ).unwrap();
+}

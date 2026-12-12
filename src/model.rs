@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub const VERSION: &str = "0.13.6";
+pub const VERSION: &str = "0.14.0";
 pub const ID_SUFFIX: &str = ".jobque.local";
 pub const DEFAULT_DB: &str = "~/.local/state/jobque/jobque.db";
 pub const DEFAULT_SOCK: &str = "~/.local/state/jobque/jobqd.sock";
@@ -100,6 +100,23 @@ pub struct Ds {
     pub disp: Option<Disp>,
 }
 
+/// A dependency edge. `dependsOn` entries name a definition and gate on the
+/// newest job of that definition; `after` entries name an explicit job id.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum Dep {
+    Def(String),
+    Job(String),
+}
+impl Dep {
+    pub fn kind(&self) -> &'static str {
+        match self { Dep::Def(_) => "definition", Dep::Job(_) => "job" }
+    }
+    pub fn value(&self) -> &str {
+        match self { Dep::Def(v) | Dep::Job(v) => v }
+    }
+}
+
 /// A normalized docker port mapping: BIND:HOST:CONTAINER/PROTO.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PortSpec {
@@ -144,6 +161,11 @@ pub struct Step {
     pub command: Vec<String>,
     pub resources: Resources,
     pub environment: BTreeMap<String, String>,
+    /// Environment variable -> file name under the daemon's secrets dir.
+    /// Only the reference is stored in the job row; the value is read at
+    /// execution time and never written to the DB or audit log.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
     pub inputs: Vec<Ds>,
     pub outputs: Vec<Ds>,
     pub ports: Vec<PortSpec>,
@@ -220,6 +242,12 @@ pub struct JobSpec {
     pub join: Option<String>,
     pub service: bool,
     pub extends: Option<String>,
+    /// Definition-level dependencies (`dependsOn`).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Explicit job-id dependencies (`after`).
+    #[serde(default)]
+    pub after: Vec<String>,
     pub steps: Vec<Step>,
     pub schedule: Option<ScheduleSpec>,
     pub array: Option<ArraySpec>,
@@ -248,6 +276,10 @@ pub struct Job {
     pub worker_pid: Option<i64>,
     pub container_id: Option<String>,
     pub attempt: i64,
+    /// Next step to execute. Steps before this index already completed and
+    /// are skipped after a transient failure (checkpoint/resume).
+    pub resume_step: i64,
+    pub deps: Vec<Dep>,
     pub resources_cpu: i64,
     pub resources_memory: Option<String>,
     pub resources_gpu: i64,

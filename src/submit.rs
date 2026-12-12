@@ -74,8 +74,19 @@ pub fn initial_state(spec: &JobSpec, force_hold: bool) -> (JobState, Vec<String>
 /// Insert one definition (expanding an array into N tasks) atomically.
 /// Returns the full job ids in submission order.
 pub fn submit_spec(db: &Db, spec: &JobSpec, opts: &SubmitOpts<'_>) -> Result<Vec<String>> {
-    let owner = whoami();
-    let owner_uid = unsafe { libc::getuid() };
+    submit_spec_as(db, spec, opts, &whoami(), unsafe { libc::getuid() })
+}
+
+/// Same as `submit_spec`, but with an explicit owner identity. The HTTP API
+/// uses the token principal here instead of the daemon's OS user.
+pub fn submit_spec_as(
+    db: &Db,
+    spec: &JobSpec,
+    opts: &SubmitOpts<'_>,
+    owner: &str,
+    owner_uid: u32,
+) -> Result<Vec<String>> {
+    let owner = owner.to_string();
     let now = iso_now();
     let (rcpu, rmem, rgpu) = aggregate_resources(spec);
     let (base_state, base_holds) = initial_state(spec, opts.sched_overlap_hold);
@@ -91,8 +102,38 @@ pub fn submit_spec(db: &Db, spec: &JobSpec, opts: &SubmitOpts<'_>) -> Result<Vec
         None => vec![(None, None, None)],
     };
 
+    let mut deps: Vec<Dep> = Vec::new();
+    for d in &spec.depends_on { deps.push(Dep::Def(d.clone())); }
+    for j in &spec.after { deps.push(Dep::Job(j.clone())); }
     let mut ids = Vec::with_capacity(tasks.len());
     db.tx(|c| {
+        // Fairness: cap one owner's active jobs (running + queued). The check
+        // runs inside the same write transaction as the inserts, and the whole
+        // array is rejected atomically when it would exceed the cap.
+        let limit: i64 = c
+            .query_row(
+                "SELECT value FROM meta WHERE key='max_active_per_owner'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if limit > 0 {
+            let active: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE owner=? AND state IN ('Q','W','T','R','S')",
+                    rusqlite::params![&owner],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if active + tasks.len() as i64 > limit {
+                return Err(format!(
+                    "owner {} quota: {} active + {} new exceeds max_active_per_owner {}",
+                    owner, active, tasks.len(), limit
+                ));
+            }
+        }
         for (array_id, array_index, array_size) in tasks {
             let seq = Db::next_seq(c)?;
             let job_id = format!("{}{}", seq, ID_SUFFIX);
@@ -111,7 +152,8 @@ pub fn submit_spec(db: &Db, spec: &JobSpec, opts: &SubmitOpts<'_>) -> Result<Vec
                 timeout_seconds: spec.timeout_seconds, suspended_at: None,
                 submitted_at: now.clone(), queued_at: now.clone(), updated_at: now.clone(),
                 started_at: None, finished_at: None, worker_pid: None, container_id: None,
-                attempt: 1, resources_cpu: rcpu, resources_memory: rmem.clone(), resources_gpu: rgpu,
+                attempt: 1, resume_step: 0, deps: deps.clone(),
+                resources_cpu: rcpu, resources_memory: rmem.clone(), resources_gpu: rgpu,
                 rerunable: spec.rerunable, retry_limit: spec.retry_limit,
                 hold_types: base_holds.clone(), exit_status: None, environment: env,
                 steps: spec.steps.clone(), working_dir: "/work".into(),
@@ -140,7 +182,7 @@ pub fn rerun_job(db: &Db, job_id: &str, actor: &str) -> Result<()> {
     db.tx(|c| {
         let j = c.query_row("SELECT attempt FROM jobs WHERE job_id=?", [job_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
         let now = iso_now();
-        c.execute("UPDATE jobs SET state='Q',attempt=?,container_id=NULL,lease_expires_at=NULL,finished_at=NULL,exit_status=NULL,queued_at=?,updated_at=? WHERE job_id=?",
+        c.execute("UPDATE jobs SET state='Q',attempt=?,resume_step=0,container_id=NULL,lease_expires_at=NULL,finished_at=NULL,exit_status=NULL,queued_at=?,updated_at=? WHERE job_id=?",
             rusqlite::params![j + 1, now, now, job_id]).map_err(|e| e.to_string())?;
         Db::audit_tx(c, actor, "rerun", "jobs", job_id, "{}")?;
         Ok(())
@@ -172,7 +214,7 @@ pub fn hold_job(db: &Db, job_id: &str, actor: &str, set: bool) -> Result<()> {
 pub fn rerun_failed_indices(db: &Db, array_id: &str, actor: &str) -> Result<i64> {
     db.tx(|c| {
         let now = iso_now();
-        let n = c.execute("UPDATE jobs SET state='Q',attempt=attempt+1,container_id=NULL,queued_at=?,updated_at=? WHERE array_id=? AND state IN ('A','E') AND exit_status<>0",
+        let n = c.execute("UPDATE jobs SET state='Q',attempt=attempt+1,resume_step=0,container_id=NULL,queued_at=?,updated_at=? WHERE array_id=? AND state IN ('A','E') AND exit_status<>0",
             rusqlite::params![now, now, array_id]).map_err(|e| e.to_string())? as i64;
         Db::audit_tx(c, actor, "rerun_failed_indices", "jobs", array_id, &serde_json::json!({"changed": n}).to_string())?;
         Ok(n)

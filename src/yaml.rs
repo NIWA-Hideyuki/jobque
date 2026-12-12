@@ -180,13 +180,49 @@ fn parse_disp(v: Option<&Value>, path: &str) -> Result<Option<Disp>, ValidationE
     }
 }
 
+pub(crate) fn validate_secret_ref(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("secret reference must be 1..128 characters".into());
+    }
+    if name.contains('/') || name.contains("..") || name.starts_with('.') {
+        return Err("secret reference must be a plain file name".into());
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+        return Err("secret reference contains invalid characters".into());
+    }
+    Ok(())
+}
+
+fn parse_secrets(m: &Mapping, base: &str) -> Result<BTreeMap<String, String>, ValidationError> {
+    let mut out = BTreeMap::new();
+    let sm = match m.get("secrets") {
+        None | Some(Value::Null) => return Ok(out),
+        Some(Value::Mapping(sm)) => sm,
+        Some(_) => return Err(err(format!("{base}.secrets"), "must be a map")),
+    };
+    if sm.len() > 32 {
+        return Err(err(format!("{base}.secrets"), "at most 32 entries"));
+    }
+    for (k, v) in sm {
+        let key = scalar_string(k, &format!("{base}.secrets"))?;
+        let reference = scalar_string(v, &format!("{base}.secrets.{key}"))?;
+        validate_env_key(&key).map_err(|e| err(format!("{base}.secrets"), e))?;
+        validate_secret_ref(&reference)
+            .map_err(|e| err(format!("{base}.secrets.{key}"), e))?;
+        out.insert(key, reference);
+    }
+    Ok(out)
+}
+
 fn parse_ds(v: &Value, path: &str, allowed_root: Option<&str>) -> Result<Ds, ValidationError> {
     let m = as_mapping(v, path)?;
     let name = string_or(m, "name", &format!("{path}.name"), "")?;
     let dsn = string_or(m, "dsn", &format!("{path}.dsn"), "")?;
+    util::validate_dsn_template(&dsn)
+        .map_err(|e| err(format!("{path}.dsn"), e))?;
     // The internal scratch namespace is never a valid user path, even when
     // no allowed-root was supplied (M25).
-    if dsn.contains(".jobque") {
+    if util::uses_reserved_namespace(&dsn) {
         return Err(err(format!("{path}.dsn"), "path is not allowed"));
     }
     if let Some(root) = allowed_root {
@@ -196,6 +232,31 @@ fn parse_ds(v: &Value, path: &str, allowed_root: Option<&str>) -> Result<Ds, Val
     }
     let disp = parse_disp(m.get("disp"), &format!("{path}.disp"))?;
     Ok(Ds { name, dsn, disp })
+}
+
+/// A list of ids (`dependsOn` / `after`), capped to keep a bad definition from
+/// making the scheduler scan an unbounded edge set.
+fn parse_id_array(map: &Mapping, key: &str, path: &str) -> Result<Vec<String>, ValidationError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Sequence(seq)) => {
+            if seq.len() > 64 {
+                return Err(err(path, "at most 64 entries"));
+            }
+            let mut out = Vec::with_capacity(seq.len());
+            for (i, v) in seq.iter().enumerate() {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    _ => return Err(err(format!("{path}[{i}]"), "must be a string")),
+                };
+                util::validate_id(&s)
+                    .map_err(|e| err(format!("{path}[{i}]"), e))?;
+                out.push(s);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(err(path, "must be an array")),
+    }
 }
 
 fn parse_ds_array(map: &Mapping, key: &str, path: &str, allowed_root: Option<&str>) -> Result<Vec<Ds>, ValidationError> {
@@ -395,6 +456,7 @@ fn parse_step(v: &Value, index: usize, allowed_root: Option<&str>) -> Result<Ste
         }
     };
 
+    let secrets = parse_secrets(m, &base)?;
     let inputs = parse_ds_array(m, "inputs", &format!("{base}.inputs"), allowed_root)?;
     let outputs = parse_ds_array(m, "outputs", &format!("{base}.outputs"), allowed_root)?;
     let volumes = match m.get("volumes") {
@@ -415,7 +477,7 @@ fn parse_step(v: &Value, index: usize, allowed_root: Option<&str>) -> Result<Ste
     }
 
     Ok(Step {
-        name, image, pull_policy, network, working_dir, command, resources, environment,
+        name, image, pull_policy, network, working_dir, command, resources, environment, secrets,
         inputs, outputs, ports, condition, run: run_line, volumes,
     })
 }
@@ -583,7 +645,10 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
     let hold = bool_or(s, "hold", "spec.hold", false)?;
 
     let output = opt_string(s, "output", "spec.output")?;
-    if output.as_deref().map(|p| p.contains(".jobque")).unwrap_or(false) {
+    if let Some(p) = &output {
+        util::validate_dsn_template(p).map_err(|e| err("spec.output", e))?;
+    }
+    if output.as_deref().map(util::uses_reserved_namespace).unwrap_or(false) {
         return Err(err("spec.output", "path is not allowed"));
     }
     if let (Some(root), Some(path)) = (allowed_root, &output) {
@@ -592,7 +657,10 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
         }
     }
     let error = opt_string(s, "error", "spec.error")?;
-    if error.as_deref().map(|p| p.contains(".jobque")).unwrap_or(false) {
+    if let Some(p) = &error {
+        util::validate_dsn_template(p).map_err(|e| err("spec.error", e))?;
+    }
+    if error.as_deref().map(util::uses_reserved_namespace).unwrap_or(false) {
         return Err(err("spec.error", "path is not allowed"));
     }
     if let (Some(root), Some(path)) = (allowed_root, &error) {
@@ -603,6 +671,8 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
     let join = opt_string(s, "join", "spec.join")?;
     let service = bool_or(s, "service", "spec.service", false)?;
     let extends = opt_string(s, "extends", "spec.extends")?;
+    let depends_on = parse_id_array(s, "dependsOn", "spec.dependsOn")?;
+    let after = parse_id_array(s, "after", "spec.after")?;
 
     let steps_v = s.get("steps").ok_or_else(|| err("spec.steps", "must be a non-empty array"))?;
     let steps_seq = steps_v.as_sequence()
@@ -641,7 +711,7 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
 
     Ok(JobSpec {
         api_version, kind, name, class, priority, execution_time, retry_limit, timeout_seconds,
-        rerunable, hold, output, error, join, service, extends, steps, schedule, array,
+        rerunable, hold, output, error, join, service, extends, depends_on, after, steps, schedule, array,
     })
 }
 
@@ -1114,5 +1184,63 @@ spec:
         let mut many_steps = String::from("apiVersion: jobque/v1\nkind: Job\nspec:\n  steps:\n");
         for _ in 0..65 { many_steps.push_str("    - image: alpine\n      command: [\"/bin/true\"]\n"); }
         assert_eq!(parse_definition(&many_steps, None, None).unwrap_err().path, "spec.steps");
+    }
+
+    #[test]
+    fn dependencies_and_dsn_templates_are_parsed() {
+        let text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: child }
+spec:
+  dependsOn: [base, etl]
+  after: ["3.jobque.local"]
+  output: /out/{index}/{date}.log
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+      outputs:
+        - name: result
+          dsn: /out/{job_id}-{attempt}.json
+          disp: NEW
+"#;
+        let spec = parse_definition(text, None, None).expect("valid dependency job");
+        assert_eq!(spec.depends_on, vec!["base", "etl"]);
+        assert_eq!(spec.after, vec!["3.jobque.local"]);
+        assert_eq!(spec.output.as_deref(), Some("/out/{index}/{date}.log"));
+        assert_eq!(spec.steps[0].outputs[0].dsn, "/out/{job_id}-{attempt}.json");
+
+        let bad = text.replace("/out/{index}/{date}.log", "/out/{nope}.log");
+        let e = parse_definition(&bad, None, None).expect_err("unknown placeholder");
+        assert_eq!(e.path, "spec.output");
+
+        let bad_dep = text.replace("dependsOn: [base, etl]", "dependsOn: [\"../escape\"]");
+        let e = parse_definition(&bad_dep, None, None).expect_err("bad dependency id");
+        assert_eq!(e.path, "spec.dependsOn[0]");
+    }
+
+    #[test]
+    fn secrets_are_references_not_values() {
+        let text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: secret-job }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+      secrets:
+        API_TOKEN: api_token
+        DB_PASSWORD: db/password
+"#;
+        let e = parse_definition(text, None, None).expect_err("slash in reference");
+        assert_eq!(e.path, "spec.steps[0].secrets.DB_PASSWORD");
+        let good = text.replace("db/password", "db_password");
+        let spec = parse_definition(&good, None, None).expect("valid secret refs");
+        assert_eq!(spec.steps[0].secrets.get("API_TOKEN").map(String::as_str), Some("api_token"));
+        assert_eq!(spec.steps[0].secrets.get("DB_PASSWORD").map(String::as_str), Some("db_password"));
+        let bad_key = good.replace("API_TOKEN", "JOBQUE_TOKEN");
+        let e = parse_definition(&bad_key, None, None).expect_err("reserved key");
+        assert_eq!(e.path, "spec.steps[0].secrets");
     }
 }
