@@ -125,6 +125,39 @@ pub fn owner_quota_block(c: &Connection, j: &Job, sched: &Scheduler) -> Result<O
     Ok(None)
 }
 
+/// Per-array concurrency gate. `maxConcurrent` is carried in each task's
+/// environment by the submitter; count the array's running/suspended tasks and
+/// hold the candidate back while the array is at its cap.
+pub fn array_quota_block(c: &Connection, j: &Job) -> Result<Option<String>> {
+    let array_id = match j.array_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(id) => id,
+        None => return Ok(None),
+    };
+    let limit = match j
+        .environment
+        .get("JOBQUE_ARRAY_MAX_CONCURRENT")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+    {
+        Some(n) => n,
+        None => return Ok(None),
+    };
+    let n: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE array_id=? AND state IN ('R','S')",
+            params![array_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if n >= limit {
+        return Ok(Some(format!(
+            "array {} at maxConcurrent {}/{}",
+            array_id, n, limit
+        )));
+    }
+    Ok(None)
+}
+
 /// Check every dependency edge. Returns `Some(reason)` when the job must wait.
 /// `dependsOn` is satisfied by the newest job of that definition reaching
 /// archive with exit_status 0; `after` names an explicit job id.
@@ -228,6 +261,7 @@ pub fn dequeue_one(db: &Db, sched: &mut Scheduler) -> Result<Option<Job>> {
             for j in cand {
                 if dependency_block(c, &j)?.is_some() { continue; }
                 if owner_quota_block(c, &j, sched)?.is_some() { continue; }
+                if array_quota_block(c, &j)?.is_some() { continue; }
                 if fits(&j, &used, &total) { picked = Some(j); break; }
             }
             let Some(job) = picked else {
@@ -279,6 +313,9 @@ pub fn explain_with(db: &Db, job_id: &str, sched: Option<&Scheduler>) -> Result<
         if let Some(r) = dependency_block(&conn, &j).unwrap_or(None) {
             reasons.push(r);
         }
+        if let Some(r) = array_quota_block(&conn, &j).unwrap_or(None) {
+            reasons.push(r);
+        }
     }
 
     // A queued peer in the same class with a higher effective priority wins.
@@ -325,5 +362,80 @@ pub fn explain_with(db: &Db, job_id: &str, sched: Option<&Scheduler>) -> Result<
         weight: q.weight, max_concurrent: q.max_concurrent, running, reasons,
         schedule_run: j.schedule_run, next_run_at: next_run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::submit::{self, SubmitOpts};
+
+    fn temp_db() -> (Db, String) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = format!(
+            "/tmp/jobque_sched_test_{}_{}.db",
+            std::process::id(),
+            nanos
+        );
+        let db = Db::open(&p, 5000).expect("open test db");
+        db.init_schema().expect("init schema");
+        (db, p)
+    }
+
+    #[test]
+    fn array_max_concurrent_limits_dispatch() {
+        let (db, p) = temp_db();
+        let text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: array-cap }
+spec:
+  class: batch
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/true"]
+  array:
+    count: 2
+    start: 1
+    step: 1
+    maxConcurrent: 1
+    onFailure: continue
+"#;
+        let spec = crate::yaml::parse_definition(text, None, None).expect("valid spec");
+        let opts = SubmitOpts {
+            definition_id: None,
+            trigger: Trigger::Manual,
+            schedule_run: None,
+            actor: "tester",
+            sched_overlap_hold: false,
+        };
+        let ids = submit::submit_spec(&db, &spec, &opts).expect("submit array");
+        assert_eq!(ids.len(), 2);
+
+        let mut sched = Scheduler::default();
+        let first = dequeue_one(&db, &mut sched)
+            .expect("first dequeue")
+            .expect("first task");
+        assert!(
+            dequeue_one(&db, &mut sched).expect("second dequeue").is_none(),
+            "maxConcurrent: 1 must hold the second task back"
+        );
+
+        // Archive the first task; the second may now dispatch.
+        db.set_fields(&first.job_id, &[("state", "A".into())])
+            .expect("archive first");
+        let second = dequeue_one(&db, &mut sched)
+            .expect("third dequeue")
+            .expect("second task");
+        assert_ne!(first.job_id, second.job_id);
+
+        drop(db);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}-wal", p));
+        let _ = std::fs::remove_file(format!("{}-shm", p));
+    }
 }
 

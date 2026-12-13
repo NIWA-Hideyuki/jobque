@@ -24,6 +24,10 @@ const MAX_ENV_TOTAL: usize = 64 * 1024;
 const MAX_COMMAND_ARGS: usize = 1024;
 const MAX_ARG_LEN: usize = 4096;
 const MAX_COMMAND_TOTAL: usize = 1024 * 1024;
+// `spec.extends` reads parent files from the catalog. Bound the chain and the
+// file size, and never follow a symlink out of the catalog.
+const MAX_EXTENDS_DEPTH: usize = 32;
+const MAX_EXTENDS_BYTES: u64 = 1024 * 1024;
 
 fn is_image_component(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -731,22 +735,85 @@ fn extends_of(root: &Value) -> Option<String> {
 }
 
 /// Read a base definition, preferring `.yaml` over `.yml`.
+///
+/// A parent is still untrusted input: validate its id, refuse symlinks, bound
+/// its size, and verify the resolved file stays inside the catalog directory.
 fn read_base(catalog_dir: &str, base_id: &str) -> Result<String, String> {
-    let dir = catalog_dir.trim_end_matches('/');
-    let prefix = if dir.is_empty() {
-        base_id.to_string()
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    util::validate_id(base_id)
+        .map_err(|e| format!("invalid extends id '{}': {}", base_id, e))?;
+    let dir = if catalog_dir.trim().is_empty() {
+        ".".to_string()
     } else {
-        format!("{dir}/{base_id}")
+        util::home_expand(catalog_dir)
     };
-    let yaml = format!("{prefix}.yaml");
-    match util::read_file(&yaml) {
-        Ok(text) => Ok(text),
-        Err(e1) => {
-            let yml = format!("{prefix}.yml");
-            util::read_file(&yml)
-                .map_err(|e2| format!("cannot read {yaml}: {e1}; cannot read {yml}: {e2}"))
-        }
+    let dir_meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("stat extends catalog {}: {}", dir, e))?;
+    if !dir_meta.is_dir() {
+        return Err(format!("extends catalog {} is not a directory", dir));
     }
+    let canonical_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("canonicalize extends catalog {}: {}", dir, e))?;
+
+    for ext in ["yaml", "yml"] {
+        let path = canonical_dir.join(format!("{}.{}", base_id, ext));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("stat extends {}: {}", path.display(), e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "extends {} is a symlink; symlinks are not allowed",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!("extends {} is not a regular file", path.display()));
+        }
+        if meta.len() > MAX_EXTENDS_BYTES {
+            return Err(format!(
+                "extends {} is too large ({} bytes, limit {} bytes)",
+                path.display(),
+                meta.len(),
+                MAX_EXTENDS_BYTES
+            ));
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("open extends {}: {}", path.display(), e))?;
+        let real = std::fs::canonicalize(&path)
+            .map_err(|e| format!("canonicalize extends {}: {}", path.display(), e))?;
+        if !real.starts_with(&canonical_dir) {
+            return Err(format!(
+                "extends {} escapes the catalog directory {}",
+                path.display(),
+                canonical_dir.display()
+            ));
+        }
+        let mut text = String::new();
+        f.take(MAX_EXTENDS_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("read extends {}: {}", path.display(), e))?;
+        if text.len() as u64 > MAX_EXTENDS_BYTES {
+            return Err(format!(
+                "extends {} is too large (limit {} bytes)",
+                path.display(),
+                MAX_EXTENDS_BYTES
+            ));
+        }
+        return Ok(text);
+    }
+    Err(format!(
+        "cannot read {}.yaml or {}.yml under {}",
+        base_id,
+        base_id,
+        canonical_dir.display()
+    ))
 }
 
 /// Deep merge two YAML values: maps merge recursively, everything else is
@@ -767,6 +834,12 @@ fn deep_merge(base: &mut Value, child: &Value) {
 /// Resolve the whole extends chain into one YAML value. `seen` holds the
 /// definition ids already visited, including the definition being parsed.
 fn load_merged(text: &str, def_id: &str, catalog_dir: &str, seen: &mut HashSet<String>) -> Result<Value, ValidationError> {
+    if seen.len() > MAX_EXTENDS_DEPTH {
+        return Err(err(
+            "spec.extends",
+            format!("extends chain is too deep (max {MAX_EXTENDS_DEPTH})"),
+        ));
+    }
     let root: Value = serde_yaml::from_str(text)
         .map_err(|e| err("", format!("invalid YAML: {e}")))?;
     let base_id = match extends_of(&root) {
@@ -1242,5 +1315,81 @@ spec:
         let bad_key = good.replace("API_TOKEN", "JOBQUE_TOKEN");
         let e = parse_definition(&bad_key, None, None).expect_err("reserved key");
         assert_eq!(e.path, "spec.steps[0].secrets");
+    }
+
+    #[test]
+    fn extends_rejects_traversal_symlink_oversize_and_depth() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jobque_extends_security_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let cat = dir.join("cat");
+        std::fs::create_dir_all(&cat).expect("catalog dir");
+        let cat_s = cat.to_string_lossy().to_string();
+
+        fn definition(extends: Option<&str>) -> String {
+            let ext = extends
+                .map(|id| format!("  extends: {}\n", id))
+                .unwrap_or_default();
+            format!(
+                "apiVersion: jobque/v1\nkind: Job\nmetadata: {{ name: ext }}\nspec:\n{}  steps:\n    - name: s\n      image: alpine\n      command: [\"/bin/true\"]\n",
+                ext
+            )
+        }
+
+        let outside = dir.join("outside.yaml");
+        std::fs::write(&outside, definition(None)).expect("outside definition");
+
+        // A base id must be a plain id; `..` is rejected before any read.
+        let child = definition(Some("../outside"));
+        let e = parse_with_extends(&child, "child", &cat_s, None, None)
+            .expect_err("traversal must be rejected");
+        assert_eq!(e.path, "spec.extends");
+
+        // A symlinked parent is refused even if it points inside the catalog.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, cat.join("linkbase.yaml")).expect("symlink");
+            let child = definition(Some("linkbase"));
+            let e = parse_with_extends(&child, "child", &cat_s, None, None)
+                .expect_err("symlink must be rejected");
+            assert!(e.message.contains("symlink"), "{}", e.message);
+        }
+
+        // Oversized parents are refused before parsing.
+        std::fs::write(
+            cat.join("big.yaml"),
+            "x".repeat(MAX_EXTENDS_BYTES as usize + 1),
+        )
+        .expect("oversize base");
+        let child = definition(Some("big"));
+        let e = parse_with_extends(&child, "child", &cat_s, None, None)
+            .expect_err("oversize must be rejected");
+        assert!(e.message.contains("too large"), "{}", e.message);
+
+        // The extends chain is bounded.
+        for i in 0..(MAX_EXTENDS_DEPTH + 1) {
+            let next = if i + 1 < MAX_EXTENDS_DEPTH + 1 {
+                Some(format!("d{}", i + 1))
+            } else {
+                None
+            };
+            std::fs::write(
+                cat.join(format!("d{}.yaml", i)),
+                definition(next.as_deref()),
+            )
+            .expect("chain file");
+        }
+        let child = definition(Some("d0"));
+        let e = parse_with_extends(&child, "child", &cat_s, None, None)
+            .expect_err("deep chain must be rejected");
+        assert!(e.message.contains("too deep"), "{}", e.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -141,7 +141,7 @@ target/debug/jobqd --db ... --socket ... --allowed-root ~/srv/jobque \
   --catalog-dir ~/.config/jobque/defs --poll-interval 1
 
 `JOBQUE_RUNNER=local`（テスト用のホスト直接実行）は `--allow-local-runner` を同時に指定しないと起動を拒否します。
-セキュリティポリシー: 既定の許可イメージは alpine / python:3.12-alpine のみ（`--allowed-image` / `--image-allowlist` で変更）。
+セキュリティポリシー: 既定の許可イメージは alpine / alpine:latest / alpine:3.20 / python:3.12-alpine（`--allowed-image` / `--image-allowlist` で変更）。
 実行時は `jobqtop image add|remove|list` でユーザーが許可イメージを追加・削除できます（jobqd 再起動不要。`--no-user-images` で無効化）。
 `0.0.0.0` 公開は `--allow-public-ports` 指定時のみ。jobqd は root 起動を拒否します（`--allow-root` で明示許可）。
 
@@ -153,10 +153,10 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 
 | 検証 | コマンド | 結果 |
 | --- | --- | --- |
-| 単体/結合テスト | `cargo test` | 64 (lib) + 2 (jobqtop) + 18 (integration) = 84 全通過 |
+| 単体/結合テスト | `cargo test` | 67 (lib) + 2 (jobqtop) + 18 (integration) = 87 全通過 |
 | 通常フロー | `bash tests/e2e.sh` | Q→R→A、stdout/stderr への DSN（allowed-root 配下の論理パス）書込み、監査 4 行、UDS PING、メトリクス、0600 バックアップを確認 |
 | UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→E を実 DB で確認 |
-| Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・ホスト bind mount）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
+| Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・名前付きボリュームの `-v`）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
 | イメージ許可リスト | `bash tests/e2e_user_images.sh` | `image add` で dry-run が通り `remove` で再び拒否、実コンテナ実行（ubuntu:latest）が完了することを確認 |
 | TUI | `python3 tests/tui_pty.py` | PTY 上でヘッダ・ job 行・F キーバーを描画、F4 フィルタ／F12 詳細のキー経路、exit code 0 を確認 |
 | TUI 定義画面 | `python3 tests/tui_defs_pty.py` | F10 定義画面の a/e/d/Enter/s/p/v/r とナビゲーションを確認 |
@@ -193,8 +193,7 @@ unit のパス置換と 0600 権限を確認済み。既存 DB に対しては `
   F12 のプローブ実表示は手動確認（PTY では F12 詳細のキー経路を確認）。
 - リソース判定はノード容量の推定値（CPU≤64 / GPU≤16、メモリは追跡のみ）で、
   設定可能なワーカープールは持たない。
-- WRR カーソルの `--persist-cursor` は cursor/credit/credit_cls を `meta` に保存する
-。
+- WRR カーソルの `--persist-cursor` は cursor/credit/credit_cls を `meta` に保存する。
 - HTTP API は `--http-listen` を指定したときだけ有効。ループバック以外を待受けるには
   `--allow-public-api` が必要で、TLS はリバースプロキシで終端する。チームの別 UID 利用者は UDS ではなく API を使う。
 - per-owner クォータとファイル secret 注入は実装済み。重み付きフェアシェア、

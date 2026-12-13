@@ -70,7 +70,7 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 | steps / env / command / dsn / ports の数とサイズが無制限 | steps 64、env 100 エントリ、command 1024 引数、各配列 64、サイズ上限 |
 | `log_tail` が 100 MiB を全読込 | 末尾 1 MiB だけ seek して読み、表示 20 行に制限 |
 | metrics がシンボリックリンクを追従して上書き | O_EXCL / O_NOFOLLOW 0600 の一時ファイル＋rename |
-| audit_log と definition_revisions が無制限 | 監査は行数キャップ、参照は LIMIT、リビジョンは世代制限 |
+| audit_log と definition_revisions が無制限 | 監査は行数キャップ、参照は LIMIT、リビジョンは定義ごとに最新 20 世代 |
 
 ## 検証結果
 

@@ -10,7 +10,7 @@ use crate::db::Db;
 use crate::model::{JobState, Trigger};
 use crate::policy::{self, SecurityPolicy};
 use crate::submit::{self, SubmitOpts};
-use crate::util::{home_expand, iso_now};
+use crate::util::{home_expand, iso_now, validate_id};
 use crate::{inspect, sched, uds, yaml};
 
 pub fn build_policy(args: &TopArgs) -> Result<Arc<SecurityPolicy>, String> {
@@ -44,11 +44,24 @@ fn ctx<'a>(db: &'a Db, args: &'a TopArgs, policy: &'a SecurityPolicy) -> Ctx<'a>
 /// Dispatch a control subcommand. Restore runs before the live DB is opened so
 /// a garbage backup can never create or modify the live database.
 pub fn run(args: &TopArgs, cmd: &CtlCmd) -> Result<Vec<String>, String> {
+    if args.readonly {
+        match cmd {
+            CtlCmd::Submit { .. }
+            | CtlCmd::Backup { .. }
+            | CtlCmd::Restore { .. }
+            | CtlCmd::Image { op: ImageOp::Add { .. } | ImageOp::Remove { .. } } => {
+                return Err("readonly: this operation changes state".into());
+            }
+            _ => {}
+        }
+    }
     if let CtlCmd::Restore { path } = cmd {
         return restore(&args.db, &args.socket, path).map(|s| vec![s]);
     }
     let db = Db::open(&args.db, 5000)?;
-    db.init_schema()?;
+    if !args.readonly {
+        db.init_schema()?;
+    }
     let policy = build_policy(args)?;
     let c = ctx(&db, args, &policy);
     match cmd {
@@ -73,6 +86,9 @@ pub fn run(args: &TopArgs, cmd: &CtlCmd) -> Result<Vec<String>, String> {
 }
 
 pub fn submit(c: &Ctx, file: &str, def_id: Option<&str>) -> Result<Vec<String>, String> {
+    if let Some(id) = def_id {
+        validate_id(id)?;
+    }
     let text = std::fs::read_to_string(home_expand(file))
         .map_err(|e| format!("{}: {}", file, e))?;
     let spec = yaml::parse_with_extends(

@@ -384,7 +384,7 @@ jobqtop image remove ubuntu:22.04  # 解除（audit に image_remove）
 この例のポイント:
 
 - `run` の image 以降にトークンがなく、`command` も無いので、`docker run -it --rm --entrypoint /usr/bin/bash <image>` と同じく `/usr/bin/bash` が引数なしで起動します。`-it` の TTY 上なので対話シェルになります。
-- `--rm` は jobque が常に付けるため no-op です（`--rm=false` は検証エラー）。
+- `--rm` は jobque が常に付けるため no-op です（`--rm=false` も jobque の `--rm` が上書きします）。
 
 `run` に image まで含めた完全な行を書くと、その行がコンテナの実行主体を定義します。
 イメージプロファイルの entrypoint / user / env は適用されず、jobque の隔離フラグ
@@ -658,7 +658,7 @@ spec:
 - マップは再帰的にマージ、スカラーと配列は子で丸ごと置換します。`steps` は配列なので、子の 1 ステップだけが残り、親のステップは置換されます。
 - `priority` は子の 9、`retryLimit` / `timeoutSeconds` / `schedule` は親の値（2 / 60 / 毎日 22:00 Asia/Tokyo）が残ります。
 - `schedule` のようなマップは、子で一部キーだけ変えられます（例: `schedule: {time: "06:00"}` で時刻だけ変更）。
-- 親が見つからないと検証エラーです。循環は `cyclic extends: ...` エラーになります。親がさらに別の親を継承するチェーンは可能です。
+- 親が見つからないと検証エラーです。循環は `cyclic extends: ...` エラーになります。親がさらに別の親を継承するチェーンは可能ですが、深さは 32 までです。親ファイルは 1 MiB 以下で、シンボリックリンクやカタログ外を指すパスは拒否されます。
 - `extends` は検証前に解決されるため、統合後の定義がすべての検証（クラス、イメージ、dsn など）を通る必要があります。
 - 親も子も `apiVersion` / `kind` を持つファイルにするのが分かりやすいです（統合後の値は子側のものが使われます）。
 

@@ -141,6 +141,11 @@ pub fn submit_spec_as(
             let mut env = build_environment(spec, &job_id, def_id, opts.schedule_run, 1, array_index, array_size);
             if let Some(a) = &spec.array {
                 env.insert("JOBQUE_ARRAY_ON_FAILURE".into(), a.on_failure.as_str().to_string());
+                if let Some(mc) = a.max_concurrent {
+                    if mc > 0 {
+                        env.insert("JOBQUE_ARRAY_MAX_CONCURRENT".into(), mc.to_string());
+                    }
+                }
             }
             let name = if let (Some(_), Some(idx)) = (&array_id, array_index) {
                 format!("{}[{}]", spec.name, idx)

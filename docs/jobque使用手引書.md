@@ -349,7 +349,7 @@ DSN では `{index}` / `{date}` / `{datetime}` / `{attempt}` / `{job_id}` / `{se
 | --- | --- | --- |
 | `apiVersion` | 必須 | `jobque/v1` |
 | `kind` | 必須 | `Job` |
-| `metadata.name` | 必須 | 定義名。ジョブ名の元になる。 |
+| `metadata.name` | 任意 | 定義名。ジョブ名の元になる。省略時は空文字列。 |
 | `spec.class` | 任意 | `batch`（既定）/ `urgent` / `low` / `gpu` |
 | `spec.timeoutSeconds` | 任意 | ステップのタイムアウト秒 |
 | `spec.retryLimit` | 任意 | 一時失敗時の再試行回数 |
@@ -486,12 +486,12 @@ jobque の追跡用フラグ、dsn / scratch マウント、`ports`、`resources
 この例は image を含む完全な行なので、profile の entrypoint は適用されず、
 `/usr/bin/bash` が引数なしで起動する（`-it` の TTY 上で対話シェル）。
 貼り付けた `docker run` 行の `--rm` は jobque が常に付けるため no-op として受理される
-（`--rm=false` は拒否）。この例のイメージは許可リストに追加済みである前提。
+（`--rm=false` も末尾の `--rm` で上書きされる）。この例のイメージは許可リストに追加済みである前提。
 
 `run` のオプションは jobque の引数の最後、image の直前に渡る。docker は同じフラグの
 最後の指定を採用するため、`--network`、`--pull`、`--cpus`、`-w`、`-u`、`--entrypoint` などは
 `run` 側が優先される。`--rm`、`--name`、`jobque.*` ラベルだけは jobque が再指定する
-（`--name` は無視され、`--rm=false` は拒否される）。
+（`--name` は無視され、`--rm=false` も末尾の `--rm` で上書きされる）。
 
 **使えるオプション**
 
@@ -780,7 +780,7 @@ F9 メニュー: `1` 保持 / `2` 解除 / `3` 再実行 / `4` 削除 / `5` 中�
 1 explain（選択中ジョブ ID を事前入力）/ 2 dry-run（選択中定義の YAML パス）/
 3 backup（空なら既定パス）/ 4 restore（パス入力後 `y/N`、daemon 停止が必要）/
 5 ジョブ履歴 / 6 定義履歴 / 7 キュー一覧。結果は output 欄に表示され、
-`--readonly` では backup / restore を拒否する。復元後は表示を再読込する。
+`--readonly` では backup / restore に加えて、submit と image add / remove も拒否する。復元後は表示を再読込する。
 
 #### 5.7.3 docker attach（コンテナへの対話的操作）
 

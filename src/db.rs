@@ -37,6 +37,10 @@ const DEFAULT_CLASSES: &[(&str, i64, i64, &str)] = &[
     ("gpu", 1, 1, "GPU jobs"),
 ];
 
+/// Keep the newest N source revisions per definition; older unique revisions
+/// are pruned so repeated edits cannot grow `definition_revisions` forever.
+const MAX_DEFINITION_REVISIONS: i64 = 20;
+
 /// Field names permitted in `set_fields` (prevents SQL injection).
 const JOB_FIELDS: &[&str] = &[
     "state", "execution_time", "lease_expires_at", "timeout_seconds", "suspended_at",
@@ -479,6 +483,10 @@ impl Db {
         self.tx(|c| {
             c.execute("INSERT OR IGNORE INTO definition_revisions(def_id,source_hash,source,valid,validation_error,at) VALUES(?,?,?,?,?,?)",
                 params![def_id, hash, source, valid as i64, err, iso_now()]).map_err(|e| e.to_string())?;
+            c.execute(
+                "DELETE FROM definition_revisions WHERE def_id=? AND rowid NOT IN (SELECT rowid FROM definition_revisions WHERE def_id=? ORDER BY at DESC, rowid DESC LIMIT ?)",
+                params![def_id, def_id, MAX_DEFINITION_REVISIONS],
+            ).map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -609,11 +617,47 @@ mod tests {
     use super::*;
 
     fn test_db() -> (Db, String) {
-        let p = format!("/tmp/jobque_db_test_{}.db", std::process::id());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = format!(
+            "/tmp/jobque_db_test_{}_{}.db",
+            std::process::id(),
+            nanos
+        );
         let _ = std::fs::remove_file(&p);
         let db = Db::open(&p, 5000).expect("open test db");
         db.init_schema().expect("init schema");
         (db, p)
+    }
+
+    #[test]
+    fn definition_revisions_are_capped() {
+        let (db, p) = test_db();
+        for i in 0..(MAX_DEFINITION_REVISIONS + 5) {
+            db.insert_revision(
+                "prod-job",
+                &format!("hash{}", i),
+                "apiVersion: jobque/v1",
+                true,
+                None,
+            )
+            .expect("insert revision");
+        }
+        let n: i64 = db
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM definition_revisions WHERE def_id='prod-job'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count revisions");
+        assert_eq!(n, MAX_DEFINITION_REVISIONS);
+        drop(db);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}-wal", p));
+        let _ = std::fs::remove_file(format!("{}-shm", p));
     }
 
     #[test]

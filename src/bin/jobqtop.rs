@@ -53,9 +53,11 @@ fn main() {
     }
     let policy = match control::build_policy(&args) { Ok(p) => p, Err(e) => die(&e) };
     let db = match Db::open(&args.db, 5000) { Ok(d) => d, Err(e) => die(&e) };
-    if let Err(e) = db.init_schema() { die(&e); }
-    if let Err(e) = catalog::ensure_catalog(&args.catalog_dir) { die(&e); }
-    if let Err(e) = catalog::rescan(&db, &args.catalog_dir, None) { eprintln!("catalog rescan: {}", e); }
+    if !args.readonly {
+        if let Err(e) = db.init_schema() { die(&e); }
+        if let Err(e) = catalog::ensure_catalog(&args.catalog_dir) { die(&e); }
+        if let Err(e) = catalog::rescan(&db, &args.catalog_dir, None) { eprintln!("catalog rescan: {}", e); }
+    }
 
     let mut app = App::new(db, args, policy);
     let result = app.run();
@@ -200,6 +202,10 @@ impl App {
     /// blocks, and the TUI is restored when the client exits (Ctrl-P Ctrl-Q
     /// detaches without stopping the job).
     fn start_attach_fullscreen(&mut self, id: &str) {
+        if self.args.readonly {
+            self.status = "readonly: attach disabled".into();
+            return;
+        }
         let job = match self.db.get_job(id) {
             Ok(Some(j)) => j,
             _ => { self.status = "attach: no such job".into(); return; }
@@ -661,7 +667,7 @@ impl App {
         }
         if self.args.readonly {
             let _ = self.text(out, h.saturating_sub(4),
-                "READONLY: backup/restore disabled", Color::Red, true);
+                "READONLY: all changes disabled", Color::Red, true);
         }
     }
 
@@ -758,7 +764,14 @@ impl App {
                 KeyCode::Char('j') | KeyCode::Down => self.menu_sel = (self.menu_sel + 1) % 9,
                 KeyCode::Char('k') | KeyCode::Up => self.menu_sel = (self.menu_sel + 8) % 9,
                 KeyCode::Esc => self.screen = Screen::Main,
-                KeyCode::Enter => { self.apply_menu(self.menu_sel)?; }
+                KeyCode::Enter => {
+                    if self.menu_sel == 8 {
+                        self.screen = Screen::Main;
+                        self.status = "cancelled".into();
+                    } else {
+                        self.apply_menu(self.menu_sel + 1)?;
+                    }
+                }
                 KeyCode::Char(c) if ('1'..='8').contains(&c) => { self.apply_menu(c.to_digit(10).unwrap() as usize)?; }
                 _ => {}
             }
