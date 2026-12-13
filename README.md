@@ -153,12 +153,13 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 
 | 検証 | コマンド | 結果 |
 | --- | --- | --- |
-| 単体/結合テスト | `cargo test` | 67 (lib) + 2 (jobqtop) + 18 (integration) = 87 全通過 |
+| 単体/結合テスト | `cargo test` | 67 (lib) + 4 (jobqtop) + 18 (integration) = 89 全通過 |
 | 通常フロー | `bash tests/e2e.sh` | Q→R→A、stdout/stderr への DSN（allowed-root 配下の論理パス）書込み、監査 4 行、UDS PING、メトリクス、0600 バックアップを確認 |
 | UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→E を実 DB で確認 |
 | Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・名前付きボリュームの `-v`）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
 | イメージ許可リスト | `bash tests/e2e_user_images.sh` | `image add` で dry-run が通り `remove` で再び拒否、実コンテナ実行（ubuntu:latest）が完了することを確認 |
 | TUI | `python3 tests/tui_pty.py` | PTY 上でヘッダ・ job 行・F キーバーを描画、F4 フィルタ／F12 詳細のキー経路、exit code 0 を確認 |
+| TUI ヘッダ | `python3 tests/tui_header_pty.py` | 80x24・40 ジョブで、即時折り返し／遅延折り返しの両ホストモデルで 4 行ヘッダが残ることを確認 |
 | TUI 定義画面 | `python3 tests/tui_defs_pty.py` | F10 定義画面の a/e/d/Enter/s/p/v/r とナビゲーションを確認 |
 | TUI attach | `python3 tests/tui_attach_pty.py` | F12→a の全画面 attach（端末ハンドオーバ、stdin 転送、jobqtop 復帰）を確認 |
 | TUI 適合性 | `python3 tests/tui_conformance_pty.py` | F9 メニュー順、readonly ゲート、`-f` クイック投入を確認 |

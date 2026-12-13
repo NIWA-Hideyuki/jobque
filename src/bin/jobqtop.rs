@@ -142,6 +142,10 @@ struct App {
     paused: bool,
     started: Instant,
     last_refresh: Instant,
+    /// Terminal size sampled at the start of the current frame. Every write
+    /// is clipped to it so no line can wrap into the next row.
+    scr_w: u16,
+    scr_h: u16,
 }
 
 impl App {
@@ -155,7 +159,7 @@ impl App {
             setup_cursor: 0, pending_confirm: None, ctl_sel: 0, ctl_output: vec![],
             pending_ctl_restore: None, prompt: None, prompt_action: String::new(),
             status: "ready".into(), paused: false, started: Instant::now(),
-            last_refresh: Instant::now() - Duration::from_secs(10) }
+            last_refresh: Instant::now() - Duration::from_secs(10), scr_w: 100, scr_h: 30 }
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -326,6 +330,8 @@ impl App {
 
     fn draw(&mut self, out: &mut std::io::Stdout) -> Result<(), String> {
         let (w, h) = terminal::size().unwrap_or((100, 30));
+        self.scr_w = w;
+        self.scr_h = h;
         queue!(out, MoveTo(0, 0), Clear(ClearType::All)).map_err(|e| e.to_string())?;
         let uptime = format!("{:02}:{:02}:{:02}", self.started.elapsed().as_secs() / 3600,
             (self.started.elapsed().as_secs() / 60) % 60, self.started.elapsed().as_secs() % 60);
@@ -444,7 +450,9 @@ impl App {
         let wide = keys.join(" | ");
         let compact = short.join(" ");
         let bar = if wide.chars().count() <= w as usize { wide } else { compact };
-        let bar: String = bar.chars().take(w as usize).collect();
+        // One column of margin on the right: writing the very last cell of the
+        // last row makes eager-wrap hosts scroll the screen by a line.
+        let bar = fit_cols(&bar, w.saturating_sub(1) as usize);
         queue!(out, MoveTo(0, y), SetAttribute(Attribute::Reverse)).map_err(|e| e.to_string())?;
         queue!(out, Print(bar), ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
         Ok(())
@@ -608,7 +616,7 @@ impl App {
         let start = tail.saturating_sub(if self.detail_follow { 0 } else { self.detail_scroll });
         for (k, l) in lines.iter().skip(start).take(maxrows).enumerate() {
             let _ = self.text(out, content_y + k as u16,
-                &l.chars().take(w as usize).collect::<String>(), Color::Grey, false);
+                &fit_cols(l, w as usize), Color::Grey, false);
         }
         let _ = self.text(out, h.saturating_sub(3),
             "l log | t transitions | Tab switch | j/k scroll | End follow | a attach | Esc back", Color::Yellow, false);
@@ -663,7 +671,7 @@ impl App {
         let max = h.saturating_sub(out_y + 4) as usize;
         for (k, l) in self.ctl_output.iter().take(max).enumerate() {
             let _ = self.text(out, out_y + 1 + k as u16,
-                &l.chars().take(w as usize).collect::<String>(), Color::Grey, false);
+                &fit_cols(l, w as usize), Color::Grey, false);
         }
         if self.args.readonly {
             let _ = self.text(out, h.saturating_sub(4),
@@ -671,7 +679,14 @@ impl App {
         }
     }
 
+    /// Write one line. The text is clipped to the sampled terminal width (and
+    /// to width-1 on the last row, so the bottom-right cell is never written:
+    /// hosts that wrap eagerly scroll the whole screen when it is). Nothing is
+    /// drawn below the screen.
     fn text(&self, out: &mut std::io::Stdout, y: u16, s: &str, color: Color, bold: bool) -> Result<(), String> {
+        if y >= self.scr_h.max(1) { return Ok(()); }
+        let max = if y + 1 >= self.scr_h { self.scr_w.saturating_sub(1) } else { self.scr_w };
+        let s = fit_cols(s, max as usize);
         queue!(out, MoveTo(0, y), SetForegroundColor(color)).map_err(|e| e.to_string())?;
         if bold { queue!(out, SetAttribute(Attribute::Bold)).map_err(|e| e.to_string())?; }
         queue!(out, Print(s), ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
@@ -1664,6 +1679,25 @@ mod chrome_tests {
         let qs = vec![q("batch", 4), q("urgent", 2), q("low", 2)];
         assert_eq!(class_gauge_line(&qs, &[], 20).chars().count(), 20);
     }
+
+    #[test]
+    fn fit_cols_counts_display_columns() {
+        assert_eq!(fit_cols("abcdef", 3), "abc");
+        assert_eq!(fit_cols("日本語", 5), "日本");
+        assert_eq!(fit_cols("日本語", 6), "日本語");
+        assert_eq!(fit_cols("a日b", 3), "a日");
+        assert_eq!(fit_cols("e\u{301}x", 1), "e\u{301}");
+        assert_eq!(fit_cols("a\tb", 3), "a b");
+        assert_eq!(fit_cols("abc", 0), "");
+    }
+
+    #[test]
+    fn class_gauge_line_truncates_by_display_columns() {
+        let qs = vec![q("日本語", 4), q("あいう", 4), q("batch", 4)];
+        let line = class_gauge_line(&qs, &[], 20);
+        assert!(disp_width(&line) <= 20, "{:?} width={}", line, disp_width(&line));
+        assert!(line.starts_with("日本語 ["), "{:?}", line);
+    }
 }
 
 fn bar(frac: f32, width: usize, _w: u16) -> String {
@@ -1681,5 +1715,41 @@ fn class_gauge_line(queues: &[Queue], jobs: &[Job], width: u16) -> String {
         line.push_str(&format!("{} [{}] {}/{}", q.class,
             bar(n as f32 / q.max_concurrent.max(1) as f32, 10, width), n, q.max_concurrent));
     }
-    line.chars().take(width as usize).collect()
+    fit_cols(&line, width as usize)
+}
+
+/// Display width of one character in terminal cells: combining marks are
+/// zero, East Asian wide and emoji are two, everything else is one.
+fn char_cols(c: char) -> usize {
+    let u = c as u32;
+    match u {
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF
+        | 0xFE20..=0xFE2F => 0,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6 | 0x1F000..=0x1F02F | 0x1F0A0..=0x1F0FF
+        | 0x1F100..=0x1F1AD | 0x1F200..=0x1F2FF | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// Truncate `s` to at most `max` terminal cells. Control characters are
+/// rendered as spaces so a status message cannot break the layout.
+fn fit_cols(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let (c, w) = if c.is_control() { (' ', 1) } else { (c, char_cols(c)) };
+        if used + w > max { break; }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+fn disp_width(s: &str) -> usize {
+    s.chars().map(char_cols).sum()
 }
