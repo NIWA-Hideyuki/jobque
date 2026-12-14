@@ -9,7 +9,7 @@
 | ステータス | 現行（実装済み動作を記載） |
 | 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md` |
-| 改訂履歴 | 2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -24,6 +24,9 @@
 5. 運用操作
    5.1 最初のジョブを動かす
    5.2 起動と終了
+      5.2.1 HTTP API
+      5.2.2 終端通知
+      5.2.3 owner ごとの実行上限
    5.3 ジョブ定義の書き方
       5.3.1 DSN（論理パス）
       5.3.2 最小構成とフィールド
@@ -31,6 +34,9 @@
       5.3.4 run の詳細（オプションと実行主体）
       5.3.5 volumes（名前付きボリューム）
       5.3.6 名前付きボリュームの生成・確認・削除（docker コマンド）
+      5.3.7 依存関係（dependsOn / after）
+      5.3.8 再試行とステップ再開
+      5.3.9 secret（steps[].secrets）
    5.4 定義を検証して投入する
    5.5 イメージ許可リストを操作する
    5.6 定期ジョブを設定する
@@ -297,15 +303,15 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 | `--allow-local-runner` | 無効 | `JOBQUE_RUNNER=local` を許可 |
 | `--container-uid` | なし（デーモン UID） | コンテナの実行 UID |
 | `--container-gid` | なし（デーモン GID） | コンテナの実行 GID |
-| `--http-listen` | 無効 | HTTP API の待受（例 `127.0.0.1:8765`）。`--api-token-file` が必須 |
-| `--api-token-file` | なし | HTTP API のトークン JSON。0600 の通常ファイル |
-| `--allow-public-api` | 無効 | HTTP API の非ループバック待受を許可（TLS はプロキシで終端） |
-| `--secrets-dir` | なし | `steps[].secrets` が参照する secret ファイルの 0700 ディレクトリ |
-| `--notify-webhook` | なし | 終端通知の webhook URL（Slack 互換 JSON） |
-| `--notify-email` | なし | 終端通知のメール宛先（`sendmail -t`） |
-| `--notify-on` | `failure` | 通知イベント。`success,failure` |
-| `--max-running-per-owner` | 0（無制限） | owner ごとの実行中ジョブ上限 |
-| `--max-active-per-owner` | 0（無制限） | owner ごとの実行中＋待ちジョブ上限（提出時に検査） |
+| `--http-listen` | 無効 | HTTP API の待受（例 `127.0.0.1:8765`）。`--api-token-file` が必須（§5.2.1） |
+| `--api-token-file` | なし | HTTP API のトークン JSON。0600 の通常ファイル（§5.2.1） |
+| `--allow-public-api` | 無効 | HTTP API の非ループバック待受を許可（TLS はプロキシで終端、§5.2.1） |
+| `--secrets-dir` | なし | `steps[].secrets` が参照する secret ファイルの 0700 ディレクトリ（§5.3.9） |
+| `--notify-webhook` | なし | 終端通知の webhook URL（Slack 互換 JSON、§5.2.2） |
+| `--notify-email` | なし | 終端通知のメール宛先（`sendmail -t`、§5.2.2） |
+| `--notify-on` | `failure` | 通知イベント。`success,failure`（§5.2.2） |
+| `--max-running-per-owner` | 0（無制限） | owner ごとの実行中ジョブ上限（§5.2.3） |
+| `--max-active-per-owner` | 0（無制限） | owner ごとの実行中＋待ちジョブ上限（提出時に検査、§5.2.3） |
 
 表は jobqd の起動オプション。jobqtop が受け付けるのは `--db` / `--socket` /
 `--catalog-dir` / `--allowed-root` / `--allowed-image` / `--image-allowlist` /
@@ -319,6 +325,144 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 許可イメージはデーモンの再起動や unit 編集をしなくても `jobqtop image` サブコマンドで
 追加・削除できる（§5.5 参照）。`--no-user-images` を jobqd と jobqtop の両方に渡せば
 この実行時追加を無効にし、起動時フラグの許可リストだけに限定できる。
+
+#### 5.2.1 HTTP API（別 UID・外部ツールからの操作）
+
+HTTP API は、jobqd と別 UID のプロセスや CI・ダッシュボードから、ジョブの投入・照会・
+cancel・rerun を行うための入口である。UDS はデーモンと同一 UID のプロセスしか接続できない
+（§3.3）ため、別主体から操作する場合は HTTP API を使う。
+
+有効にする手順:
+
+1. トークンファイルを 0600 の通常ファイルで作る（symlink 不可）。JSON 配列で、
+   `name` は提出者名、`role` は `view` / `submit` / `admin`。
+
+   ```json
+   [
+     {"name": "ci", "token": "<長いランダム文字列>", "role": "submit"},
+     {"name": "dash", "token": "<別のランダム文字列>", "role": "view"}
+   ]
+   ```
+
+   ```sh
+   chmod 600 ~/.config/jobque/tokens.json
+   ```
+
+2. `--http-listen` と `--api-token-file` を付けて jobqd を起動する。
+   `--http-listen` を省略すると API は無効である。
+
+   ```sh
+   jobqd ... --http-listen 127.0.0.1:8765 \
+             --api-token-file ~/.config/jobque/tokens.json
+   ```
+
+3. `/healthz` で疎通を確認する。ここだけは認証不要。
+
+   ```sh
+   curl -sS http://127.0.0.1:8765/healthz
+   ```
+
+4. 以後は `Authorization: Bearer <token>` を付ける。トークンはリクエストごとに
+   再読込されるため、追加・失効に jobqd の再起動は不要。
+
+| ロール | できること |
+| --- | --- |
+| `view` | GET のみ |
+| `submit` | GET と、自分のジョブの submit / rerun / cancel |
+| `admin` | 全操作（他 owner のジョブも含む） |
+
+API から投入したジョブの owner はトークンの `name` になる。監査ログの actor は
+`api:<name>` である。
+
+| メソッド | パス | 用途 |
+| --- | --- | --- |
+| GET | `/healthz` | 死活・バージョン（認証不要） |
+| GET | `/metrics` | Prometheus 形式 |
+| GET | `/v1/jobs` | `state` / `class` / `owner` / `limit` で絞り込み |
+| GET | `/v1/jobs/{id}` | 1 ジョブ |
+| POST | `/v1/jobs` | YAML または `{"yaml":"..."}` を投入 |
+| GET | `/v1/jobs/{id}/audit` | 監査行 |
+| POST | `/v1/jobs/{id}/cancel` | キャンセル |
+| POST | `/v1/jobs/{id}/rerun` | 再実行 |
+| GET | `/v1/queues` | クラス定義 |
+| GET | `/v1/definitions` | カタログ定義 |
+
+投入と照会の例:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8765/v1/jobs \
+  -H "Authorization: Bearer $JOBQUE_TOKEN" \
+  --data-binary @job.yaml
+
+curl -sS -H "Authorization: Bearer $JOBQUE_TOKEN" \
+  "http://127.0.0.1:8765/v1/jobs?state=R&class=batch&limit=20"
+```
+
+本文は生 YAML のほか、`{"yaml": "<YAML 文字列>"}` の JSON でもよい。YAML の検証は
+CLI と同じ `SecurityPolicy`（イメージ許可リストなど）を通る。DSN は実行時にデーモンの
+`--allowed-root` 配下へ解決される。
+
+既定ではループバックでしか待ち受けない。`0.0.0.0` など外部アドレスで待ち受けるには
+`--allow-public-api` が必要である。API 自身は TLS を終端しないため、外部に出す場合は
+リバースプロキシで TLS を終端し、認証を外さない。
+
+Python からは同梱の SDK を使える。
+
+```sh
+python3 -m pip install -e sdk/python
+```
+
+```python
+from jobque_sdk import Client
+
+jq = Client("http://127.0.0.1:8765", token=token)
+ids = jq.submit_file("job.yaml")
+job = jq.wait(ids[0], timeout=3600)
+print(job["state"], job["exit_status"])
+```
+
+#### 5.2.2 終端通知（webhook / メール）
+
+ジョブが終端状態になったときに、webhook またはメールで知らせる。TUI やポーリングで
+監視しなくても、成功・失敗を外部へ流せる。
+
+| オプション | 意味 |
+| --- | --- |
+| `--notify-webhook <URL>` | Slack 互換 JSON を POST する。`http` / `https` のみ |
+| `--notify-email <addr>` | `sendmail -t` で送る。改行を含む宛先は拒否 |
+| `--notify-on <events>` | 通知するイベント。既定は `failure`。成功も送るなら `success,failure` |
+
+```sh
+jobqd ... --notify-webhook https://hooks.slack.com/services/... \
+          --notify-on success,failure
+```
+
+- 通知するのは、成功して `A` になったときと、失敗して最終 `A` になったときである。
+  再試行中の `E` / `T` では送らない。
+- webhook の本文は `text` と、`event` / `job_id` / `name` / `owner` / `class` / `state` /
+  `exit_status` / `attempt` / `reason` / 時刻 / `duration_seconds` などを含む JSON で、
+  Slack の incoming webhook にそのまま送れる。送信には `curl` コマンドを使う。
+- webhook の配送は 5 秒で打ち切る。結果は `audit_log` の `action=notify` に、イベントと
+  宛先ごとの `ok` / エラーとして残る。通知に失敗してもジョブの状態は変えない。
+- 宛先は jobqd の起動フラグだけで決まり、YAML からは指定できない。
+
+#### 5.2.3 owner ごとの実行上限（クォータ）
+
+1 人の owner が実行スロットを占有し続けるのを防ぐ。既定はどちらも 0（無制限）。
+
+| オプション | 検査する時点 | 数える状態 | 超過したとき |
+| --- | --- | --- | --- |
+| `--max-running-per-owner N` | dequeue 時 | `R` / `S` | その owner の候補を取得しない。他の owner は進む |
+| `--max-active-per-owner N` | 提出時 | `Q` / `W` / `T` / `R` / `S` | 提出を拒否する。アレイは全体を拒否 |
+
+```sh
+jobqd ... --max-running-per-owner 2 --max-active-per-owner 5
+```
+
+- `--max-active-per-owner` の値は DB の `meta.max_active_per_owner` に保存され、
+  CLI・TUI・API が同じ値を見る。
+- 実行中上限は dequeue 時にだけ効く。既に実行中のジョブが上限に達していても、
+  新規の提出自体は通る。
 
 ### 5.3 ジョブ定義の書き方
 
@@ -353,11 +497,14 @@ DSN では `{index}` / `{date}` / `{datetime}` / `{attempt}` / `{job_id}` / `{se
 | `metadata.name` | 任意 | 定義名。ジョブ名の元になる。省略時は空文字列。 |
 | `spec.class` | 任意 | `batch`（既定）/ `urgent` / `low` / `gpu` |
 | `spec.timeoutSeconds` | 任意 | ステップのタイムアウト秒 |
-| `spec.retryLimit` | 任意 | 一時失敗時の再試行回数 |
+| `spec.retryLimit` | 任意 | 一時失敗時の再試行回数。失敗ステップから再開する（§5.3.8） |
+| `spec.dependsOn` | 任意 | 定義 ID の配列。その定義の最新ジョブの成功を待つ（§5.3.7） |
+| `spec.after` | 任意 | ジョブ ID の配列。指定ジョブの成功を待つ（§5.3.7） |
 | `spec.steps` | 必須 | 1〜64 個。各ステップは `image` / `command`、または `run` で実行内容を指定する。`run` に image が無ければ `image` も必要。 |
 | `spec.steps[].image` | `run` に image が無ければ必須 | 許可リスト内のイメージ |
 | `spec.steps[].command` | 任意 | イメージ ENTRYPOINT への argv。省略時は ENTRYPOINT / CMD |
 | `spec.steps[].outputs` | 任意 | `dsn` で成果物を書き出す |
+| `spec.steps[].secrets` | 任意 | 環境変数名 → secret ファイル名。値は実行時に読む（§5.3.9） |
 | `spec.service` | 任意 | 常駐ジョブ。`-d` でも自動昇格する |
 | `spec.ports` | 任意 | `network: bridge` が必要 |
 | `spec.array` | 任意 | 同じ steps を複数ジョブに展開する |
@@ -609,7 +756,7 @@ docker run --rm -v NAME:/v alpine chown $(id -u):$(id -g) /v
 実行時エラー）。jobque の scratch / dsn マウントは `volumes` より後に付くため、
 同じコンテナパスを指定すると scratch / dsn 側が優先される。
 
-### 5.3.6 名前付きボリュームの生成・確認・削除（docker コマンド）
+#### 5.3.6 名前付きボリュームの生成・確認・削除（docker コマンド）
 
 jobque は名前付きボリュームを作成・削除しない。定義の `-v` / `volumes` を `docker run` に
 渡すだけで、ボリュームのライフサイクルは Docker 側の操作になる。jobqtop / jobqd には
@@ -663,6 +810,90 @@ docker volume prune --all
 docker run --rm -v jobdata:/data -v "$PWD":/backup alpine:latest \
   tar czf /backup/jobdata.tgz -C /data .
 ```
+
+#### 5.3.7 依存関係（dependsOn / after）
+
+前段の成功を待ってから実行する。`dependsOn` は定義 ID、`after` はジョブ ID を指定する。
+
+| フィールド | 待つ相手 | 実行を許す条件 |
+| --- | --- | --- |
+| `spec.dependsOn` | 定義 ID の配列（最大 64） | その定義の最新ジョブが `A` かつ `exit_status=0` |
+| `spec.after` | ジョブ ID の配列 | 指定ジョブが `A` かつ `exit_status=0` |
+
+```yaml
+apiVersion: jobque/v1
+kind: Job
+metadata:
+  name: report
+spec:
+  dependsOn: [extract]
+  steps:
+    - name: report
+      image: alpine:3.20
+      command: ["/bin/sh", "-c", "echo report"]
+```
+
+- 条件を満たすまでジョブは `Q` に留まる。`jobqtop explain <id>` は
+  `waiting for definition extract: no prior job` や
+  `waiting for definition extract: newest job <id> is S` のように理由を表示する。
+- `dependsOn` は常に「最新ジョブ」を見る。まだ一度も実行されていない定義は待機し続ける。
+  最新ジョブが失敗している場合も、成功するまで待つ。
+- 失敗した親は自動再実行されない。親を修正して再実行するか、子をキャンセルする。
+- `after` はジョブ ID を直接指定する。定義を再投入すると ID が変わるため、通常は
+  `dependsOn` を使う。
+- 依存は dequeue 時に評価する。条件待ちのジョブは実行スロットを消費しない。
+
+#### 5.3.8 再試行とステップ再開
+
+一時的な失敗だけを、完了済みステップを繰り返さずに再試行する。
+
+- 一時エラーは `E` → `T` → `Q` と遷移し、`spec.retryLimit` 回まで再試行する。
+  再試行間隔は指数バックオフである。
+- ステップが成功するたびに `resume_step` を次の index へ進める。一時エラーで `T` へ
+  移るときは、失敗したステップの index を `resume_step` に保存し、scratch を保持する。
+  再試行はその index から始めるため、完了済みステップは再実行されない。
+- 例: 3 ステップのジョブで 2 番目が timeout し、`retryLimit: 1` なら、再試行は
+  2 番目から実行する。1 番目は再実行しない。
+- 非ゼロ終了は恒久失敗として扱い、`retryLimit` の対象外である（再試行しない）。
+- 完了または恒久失敗で scratch を削除する。計算途中の状態保存（アプリケーション固有の
+  チェックポイント）は定義側で実装する。
+- 1 回実行ジョブの lease は 120 秒で更新されない。120 秒を超える処理は service か
+  array に分割する（§6.3）。
+
+#### 5.3.9 secret（steps[].secrets）
+
+パスワードや API キーを YAML や DB に書かず、実行時だけ環境変数として渡す。
+
+1. secret ディレクトリを 0700 で作る。
+2. 値ごとにファイルを 0600 で置く。ファイル名が参照名になる。
+3. jobqd に `--secrets-dir` を渡す。
+4. YAML のステップに `secrets` を書く。
+
+```sh
+install -d -m 700 ~/.config/jobque/secrets
+printf '%s' "$API_TOKEN" > ~/.config/jobque/secrets/api_token
+chmod 600 ~/.config/jobque/secrets/api_token
+jobqd ... --secrets-dir ~/.config/jobque/secrets
+```
+
+```yaml
+spec:
+  steps:
+    - name: call
+      image: alpine:3.20
+      secrets:
+        API_TOKEN: api_token
+      command: ["/bin/sh", "-c", "test -n \"$API_TOKEN\""]
+```
+
+- `secrets` は環境変数名 → ファイル名のマップで、最大 32 件。キーは `environment` と
+  同じ規則で、`JOBQUE_` 接頭辞は使えない。
+- ファイルは通常ファイルのみ（symlink 不可）、group/world 読み取り不可、64 KiB 以下、
+  UTF-8。ディレクトリは 0700 の実ディレクトリ。
+- 値は `jobs.steps` / `jobs.environment` / `audit_log` に保存しない。未設定・欠落は
+  ステップ開始前の恒久失敗になる。
+- Vault / SOPS などは、外部エージェントがこのディレクトリへファイルを書き出す形で
+  連携する。
 
 ### 5.4 定義を検証して投入する
 
@@ -943,7 +1174,7 @@ jobqtop list
 
 | 症状 | 確認 | 原因・対処 |
 | --- | --- | --- |
-| ジョブが `Q` のまま動かない | `jobqtop explain <id>` | 保持、`max_concurrent`、リソース、上位優先度、WRR カーソルの理由を表示 |
+| ジョブが `Q` のまま動かない | `jobqtop explain <id>` | 保持、`max_concurrent`、リソース、上位優先度、WRR カーソル、依存待ち（§5.3.7）、owner クォータ（§5.2.3）の理由を表示 |
 | 定義が拒否される | `explain --dry-run` | キーパス付きエラー。`executionTime` と `schedule` の併用不可など |
 | 出力ファイルが無い | F12 の解決済み実パス | DSN（§5.3.1）は allowed-root 配下の論理名。`.jobque` は予約 |
 | F12 に `open /out/...: No such file` と出る | jobqtop の起動引数 | `--allowed-root` の既定は `~/srv/jobque`。jobqd が別のルートなら同じ値を明示する。論理パスは root 配下に解決される |
@@ -990,7 +1221,7 @@ jobqtop list
 - 標準入力の対話を前提とするバッチジョブ、大容量共有メモリ、外部 GUI は対象外（service の attach は §5.7.3）。
 - リソース容量はノード固定の推定値（CPU≤64 / GPU≤16、メモリは追跡のみ）。
   設定可能なワーカープールは持たない。
-- 再試行は失敗ステップから再開するが、アプリケーション固有のチェックポイント
+- 再試行は失敗ステップから再開する（§5.3.8）が、アプリケーション固有のチェックポイント
   （計算途中の状態保存）は定義側で実装する。長時間ジョブは `spec.array` で分割する。
 - 1 回実行ジョブの lease は 120 秒で、実行中に更新されない。120 秒を超える処理は service ジョブにするか、`array` で 120 秒以内に分割する。
 - 仕様側で未実装と決定済みの P9（drain 中の手動投入拒否）と P11（Shift-F11）は存在しない。
@@ -1106,28 +1337,3 @@ TUI キーは `src/bin/jobqtop.rs` の `handle_key()` と `tests/tui_pty.py` /
 `submit` / `list` / `explain` / `history` / `queues` / `dry-run` / `backup` /
 `restore` を実行して確認済み。§5.3.3 の run の 3 例は `explain --dry-run` と
 捨てデーモンでの実行（コンテナ UID と出力）で確認済み。
-
-
-## 0.14.0 の運用（API・通知・依存・再開）
-
-- HTTP API: `jobqd` に `--http-listen 127.0.0.1:8765 --api-token-file <json>` を渡す。
-  トークンファイルは 0600 の通常ファイル。ロールは `view` / `submit` / `admin`。
-  `GET /healthz` 以外は `Authorization: Bearer <token>` が必要。非ループバックに
-  公開する場合は `--allow-public-api` を付け、TLS はリバースプロキシで終端する。
-  Python SDK は `sdk/python`（`pip install -e sdk/python`）。
-- 通知: `--notify-webhook <Slack 互換 URL>` / `--notify-email <addr>` /
-  `--notify-on success,failure`。webhook は `text` と構造化フィールドを含む JSON。
-  配送結果は `audit_log` の `notify` に残る。通知失敗はジョブ状態を変えない。
-- 依存: `spec.dependsOn: [定義ID...]` はその定義の最新ジョブが `A` かつ exit 0 に
-  なるまで待つ。まだ一度も実行されていない定義は待機し続ける（`explain` に
-  `no prior job` と出る）。`spec.after: ["<job-id>"]` は明示ジョブを待つ。待機理由は
-  `jobqtop explain <id>` に出る。失敗した親は自動再実行されない。
-- 再開: 一時エラー（timeout / lease 切れなど）の再試行は `resume_step` から実行し、
-  完了済みステップを繰り返さない。非ゼロ終了は従来どおり恒久失敗で、再試行しない。
-- secret: `jobqd --secrets-dir ~/.config/jobque/secrets`（0700）を指定し、YAML の
-  `steps[].secrets` に `環境変数名: ファイル名` を書く。値は実行時に読み、DB には
-  参照だけを残す。ファイルは 0600・通常ファイル（symlink 不可）。Vault/SOPS は
-  外部エージェントがこのディレクトリへ書き出す。
-- 公平性: `--max-running-per-owner N` は owner ごとの `R`/`S` を N 件に制限する。
-  `--max-active-per-owner N` は `Q`/`W`/`T`/`R`/`S` の合計を提出時に制限し、
-  超過するアレイは全体が拒否される。どちらも 0（既定）は無制限。
