@@ -5,11 +5,11 @@
 | 文書名 | jobque 使用手引書 |
 | バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
-| 更新日 | 2026-12-13 |
+| 更新日 | 2026-12-14 |
 | ステータス | 現行（実装済み動作を記載） |
 | 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md` |
-| 改訂履歴 | 2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -30,6 +30,7 @@
       5.3.3 run を使う場合と使わない場合の違い
       5.3.4 run の詳細（オプションと実行主体）
       5.3.5 volumes（名前付きボリューム）
+      5.3.6 名前付きボリュームの生成・確認・削除（docker コマンド）
    5.4 定義を検証して投入する
    5.5 イメージ許可リストを操作する
    5.6 定期ジョブを設定する
@@ -607,6 +608,61 @@ docker run --rm -v NAME:/v alpine chown $(id -u):$(id -g) /v
 `volumes` もホストパスは拒否され、Docker ランナー専用である（`JOBQUE_RUNNER=local` では
 実行時エラー）。jobque の scratch / dsn マウントは `volumes` より後に付くため、
 同じコンテナパスを指定すると scratch / dsn 側が優先される。
+
+### 5.3.6 名前付きボリュームの生成・確認・削除（docker コマンド）
+
+jobque は名前付きボリュームを作成・削除しない。定義の `-v` / `volumes` を `docker run` に
+渡すだけで、ボリュームのライフサイクルは Docker 側の操作になる。jobqtop / jobqd には
+ボリューム操作のサブコマンドや画面はない。以下はすべて jobqd の外側で実行する docker コマンドである。
+
+生成:
+
+```sh
+# 初回の docker run -v NAME:... で Docker が自動作成する。事前作成は必須ではない
+docker volume create jobdata
+# 後で選別しやすいようラベルを付ける
+docker volume create --label app=jobque jobdata
+```
+
+確認:
+
+```sh
+docker volume ls
+docker volume ls --filter name=jobdata
+docker volume inspect jobdata --format '{{.Name}} {{.Driver}} {{.Mountpoint}}'
+# 使用中のコンテナを特定する
+docker ps --filter volume=jobdata --format '{{.Names}}'
+```
+
+`inspect` の `Mountpoint` はホスト側の実体パス（既定は
+`/var/lib/docker/volumes/<NAME>/_data`）である。
+
+削除:
+
+ボリュームは使用中だと削除できない。サービスジョブは jobqtop の F9 → `7` 終了（KILL）などで
+止めてから実行する。使用中に実行すると
+`Error response from daemon: remove <NAME>: volume is in use - [<container id>]` で失敗する。
+
+```sh
+docker volume rm jobdata
+
+# 未使用の匿名ボリュームを削除する（既定）
+docker volume prune
+# 名前付きも含め、未使用の全ボリュームを削除する。jobque のジョブのデータも消える
+docker volume prune --all
+```
+
+注意:
+
+- コンテナは `--rm` で起動されるが、`--rm` が削除するのはコンテナと匿名ボリュームだけである。
+  名前付きボリュームはジョブが `A` になっても残り、次の実行で再利用される。
+- `docker volume rm` と `prune` はデータを消す。残したい場合は jobqd の外側でコピーする。
+  コピー先の tarball は root 所有で作られる。
+
+```sh
+docker run --rm -v jobdata:/data -v "$PWD":/backup alpine:latest \
+  tar czf /backup/jobdata.tgz -C /data .
+```
 
 ### 5.4 定義を検証して投入する
 
