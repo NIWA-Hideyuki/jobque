@@ -645,6 +645,11 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
         Some(0) | None => None,
         Some(_) => return Err(err("spec.timeoutSeconds", "must be 0 or 1..2592000")),
     };
+    let max_runtime_seconds = match opt_i64(s, "maxRuntimeSeconds", "spec.maxRuntimeSeconds")? {
+        Some(n) if n > 0 && n <= 2_592_000 => Some(n),
+        Some(0) | None => None,
+        Some(_) => return Err(err("spec.maxRuntimeSeconds", "must be 0 or 1..2592000")),
+    };
     let rerunable = bool_or(s, "rerunable", "spec.rerunable", true)?;
     let hold = bool_or(s, "hold", "spec.hold", false)?;
 
@@ -715,6 +720,7 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
 
     Ok(JobSpec {
         api_version, kind, name, class, priority, execution_time, retry_limit, timeout_seconds,
+        max_runtime_seconds,
         rerunable, hold, output, error, join, service, extends, depends_on, after, steps, schedule, array,
     })
 }
@@ -1239,10 +1245,30 @@ spec:
     }
 
     #[test]
+    fn max_runtime_seconds_parses_and_zero_means_unlimited() {
+        let text = VALID_BASE.replace(
+            "  steps:\n",
+            "  maxRuntimeSeconds: 3600\n  steps:\n",
+        );
+        assert_eq!(parse_definition(&text, None, None).unwrap().max_runtime_seconds, Some(3600));
+        let text = VALID_BASE.replace(
+            "  steps:\n",
+            "  maxRuntimeSeconds: 0\n  steps:\n",
+        );
+        assert_eq!(parse_definition(&text, None, None).unwrap().max_runtime_seconds, None);
+        let text = VALID_BASE.replace(
+            "  steps:\n",
+            "  maxRuntimeSeconds: -1\n  steps:\n",
+        );
+        assert_eq!(parse_definition(&text, None, None).unwrap_err().path, "spec.maxRuntimeSeconds");
+    }
+
+    #[test]
     fn resource_caps_are_enforced() {
-        let cases: [(&str, &str, &str); 6] = [
+        let cases: [(&str, &str, &str); 7] = [
             ("  retryLimit: 101\n", "spec.retryLimit", "retry"),
             ("  timeoutSeconds: 2592001\n", "spec.timeoutSeconds", "timeout"),
+            ("  maxRuntimeSeconds: 2592001\n", "spec.maxRuntimeSeconds", "max runtime"),
             ("  array:\n    count: 10001\n", "spec.array.count", "array count"),
             ("  schedule:\n    freq: daily\n    time: \"00:00\"\n    interval: 31536001\n", "spec.schedule.interval", "interval"),
             ("  schedule:\n    freq: daily\n    time: \"00:00\"\n    maxRuns: 100001\n", "spec.schedule.maxRuns", "maxRuns"),

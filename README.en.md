@@ -190,9 +190,14 @@ fix or rerun the parent (or cancel the child).
 
 Steps run serially. After each successful step jobque records the next step
 index and keeps the job's work directory. If a *transient* failure (timeout,
-lease expiry, network) triggers a retry, execution starts at the failed step.
-Non-zero exits are permanent by default, as before; use `retryLimit` for
-transient classes only.
+max-runtime cap, reclaimed stale lease, network) triggers a retry, execution
+starts at the failed step. Non-zero exits are permanent by default, as before;
+use `retryLimit` for transient classes only.
+
+A running job renews its lease every 30 seconds (services included), so the
+lease never caps a healthy job's runtime; it only reclaims jobs whose worker
+died. Bound runtime explicitly with `spec.maxRuntimeSeconds` (whole attempt) or
+`spec.timeoutSeconds` (per step); both default to unlimited.
 
 ## HTTP API
 

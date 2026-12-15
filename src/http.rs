@@ -302,6 +302,8 @@ fn job_json(j: &Job) -> serde_json::Value {
         "finished_at": j.finished_at,
         "attempt": j.attempt,
         "resume_step": j.resume_step,
+        "timeout_seconds": j.timeout_seconds,
+        "max_runtime_seconds": j.max_runtime_seconds,
         "exit_status": j.exit_status,
         "definition_id": j.definition_id,
         "trigger": j.trigger.as_str(),

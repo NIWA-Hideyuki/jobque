@@ -21,7 +21,10 @@ DAG エンジンや Kubernetes の置き換えではなく、外部制御プレ�
 ### 落ちても壊れにくい
 ジョブは 9 つの状態と lease で管理し、一時的な失敗は指数バックオフで再試行します。
 デーモン再起動時は孤立コンテナの停止、stale lease の回収、中断ジョブの再開、サービスの
-再投入を行います。バックアップは WAL チェックポイント後に取得し、SHA-256 サイドカ付きで
+再投入を行います。実行中のジョブは 30 秒ごとに lease を更新するため、正常に動いている
+ジョブが lease で打ち切られることはありません。実行時間を制限したいときは
+`spec.maxRuntimeSeconds`（ジョブ全体）か `spec.timeoutSeconds`（ステップごと）を指定します
+（どちらも既定は無期限）。バックアップは WAL チェックポイント後に取得し、SHA-256 サイドカ付きで
 復元できます。監査ログは既定で 90 日・最大 100 万行保持します。
 
 ### 監査と安全側の設計
@@ -153,7 +156,7 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 
 | 検証 | コマンド | 結果 |
 | --- | --- | --- |
-| 単体/結合テスト | `cargo test` | 67 (lib) + 4 (jobqtop) + 18 (integration) = 89 全通過 |
+| 単体/結合テスト | `cargo test` | 70 (lib) + 4 (jobqtop) + 20 (integration) = 94 全通過 |
 | 通常フロー | `bash tests/e2e.sh` | Q→R→A、stdout/stderr への DSN（allowed-root 配下の論理パス）書込み、監査 4 行、UDS PING、メトリクス、0600 バックアップを確認 |
 | UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→E を実 DB で確認 |
 | Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・名前付きボリュームの `-v`）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |

@@ -333,4 +333,33 @@ YAML
   echo "rejected: $BAD"
 done
 
+echo "== maxRuntimeSeconds stops a running container =="
+cat > "$TD/docker-maxrun.yaml" <<'YAML'
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: docker-maxrun }
+spec:
+  class: batch
+  maxRuntimeSeconds: 2
+  output: /out/docker-maxrun.log
+  steps:
+    - name: main
+      image: alpine:latest
+      pullPolicy: never
+      network: none
+      command: ["/bin/sh", "-c", "sleep 30"]
+YAML
+JIDM=$("$BIN/jobqtop" --db "$DB" submit --allowed-root "$ALLOWED" "$TD/docker-maxrun.yaml" | awk '{print $2}')
+STATE_M=""
+for i in $(seq 1 150); do
+  STATE_M=$("$BIN/jobqtop" --db "$DB" list | awk -v j="$JIDM" '$1==j {print $4; exit}')
+  [ "$STATE_M" = "A" ] && break
+  sleep 0.2
+done
+echo "state: $STATE_M"
+[ "$STATE_M" = "A" ]
+"$BIN/jobqtop" --db "$DB" history "$JIDM" | grep -q "max runtime exceeded"
+# The container is killed and removed, so it cannot keep running unobserved.
+[ "$(docker ps -aq --filter label=jobque.job_id="$JIDM" | wc -l)" = "0" ]
+
 echo "DOCKER E2E OK"

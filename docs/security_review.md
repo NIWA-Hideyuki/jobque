@@ -95,7 +95,7 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 - 0.0.0.0 公開の既定拒否と `--allow-public-ports` による許可
 - 実サービスコンテナへの HTTP 200 到達と UDS KILL 後のクリーンアップ
 
-その他の検証: `cargo test` 89 件（lib 67 + jobqtop 4 + integration 18）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_docker.sh`,
+その他の検証: `cargo test` 94 件（lib 70 + jobqtop 4 + integration 20）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_docker.sh`,
 `e2e_user_images.sh`, `e2e_conformance.sh`, `security_e2e.sh`, `e2e_service.sh`, `e2e_api.sh`, `tui_pty.py`, `tui_header_pty.py`, `tui_conformance_pty.py`,
 `tui_defs_pty.py` すべて通過。
 ステージング install で実 DB は不変。

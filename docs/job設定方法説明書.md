@@ -3,15 +3,15 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque ジョブ定義 YAML 設定方法 |
-| バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
-| 作成日 / 改訂 | 2026-12-05 / 2026-12-15（0.14.0 改訂、イメージ別ガイド参照を追加） |
+| バージョン | 0.15.0（`src/model.rs` の `VERSION` と一致） |
+| 作成日 / 改訂 | 2026-12-05 / 2026-12-15（0.15.0 改訂、`maxRuntimeSeconds` と実行時間の上限の説明を追加） |
 | ステータス | 現行（実装済み動作に基づく） |
-| 対象 | 単一ホストで動く jobque 0.14.0（`jobqd` / `jobqtop`） |
+| 対象 | 単一ホストで動く jobque 0.15.0（`jobqd` / `jobqtop`） |
 | 関連資料 | `docs/実装仕様.md` §3、`docs/jobque使用手引書.md` §5.3、`docs/イメージ別ジョブガイド.md`、`examples/defs/` |
 
 この文書は、ジョブ定義 YAML の書き方を、実務で迷いやすい点（パスの意味、検証と投入の違い、データの受け渡し、例の意図）を軸にまとめたものです。検証の厳密な順序や内部実装は `docs/実装仕様.md` §3 を参照してください。動作確認済みの定義は `examples/defs/` にあります。
 
-> 重要: この文書は jobque 0.14.0 の現行実装に合わせています。バージョンが変わったら、制限値とエラーメッセージを実装で確認してください。
+> 重要: この文書は jobque 0.15.0 の現行実装に合わせています。バージョンが変わったら、制限値とエラーメッセージを実装で確認してください。
 
 ## 1. DSN（Data Source Name）と論理パス（最初に読む）
 
@@ -63,7 +63,7 @@ spec:
 - `command` は文字列の配列です。シェルは介さないため、パイプやリダイレクトは `/bin/sh -c` で囲みます。
 - `dsn` は §1 の論理パスです。この例では `--allowed-root ~/srv/jobque` の `~/srv/jobque/data/hello/out.txt` に対応します。
 - `outputs` の `disp` は書き込み可にする指定です（`OLD` / `NEW` / `MOD`）。省略すると読み取り専用マウントになり、書けません。
-- `class` を省略すると `batch`、`priority` は 0、`retryLimit` は 0、`timeoutSeconds` を省略するとタイムアウトなしです（ただし §13.1 の 120 秒リース制約に注意）。
+- `class` を省略すると `batch`、`priority` は 0、`retryLimit` は 0、`timeoutSeconds` / `maxRuntimeSeconds` を省略すると実行時間の上限なしです（§13.1）。
 
 検証して投入するまでの流れです。
 
@@ -163,6 +163,7 @@ spec:
 | `dependsOn` | array | | 空 | 定義 ID の配列。その定義の最新ジョブが成功するまで待つ（0.14.0）。 |
 | `after` | array | | 空 | ジョブ ID の配列。指定ジョブが成功するまで待つ（0.14.0）。 |
 | `timeoutSeconds` | integer 0..2592000 | 0（無制限） | | 各ステップの実行時間の上限。0 は無制限（§13.1 参照）。 |
+| `maxRuntimeSeconds` | integer 0..2592000 | 0（無制限） | | ジョブ全体（全ステップ合計）の実行時間の上限。試行ごとに計測し、`S` 中断中は止まる（§13.1）。 |
 | `executionTime` | RFC3339 文字列 | なし | | 未来なら `W`（遅延待ち）。`schedule` と併用不可。書式は検証されない（§13 参照）。 |
 | `rerunable` | boolean | true | | ジョブに記録される再実行可否フラグ。現行では再実行の制限には使われない（§13 参照）。 |
 | `hold` | boolean | false | | true なら投入時 `H`（USER 保持）。F9 の 2 で解除。 |
@@ -745,6 +746,7 @@ jobqtop --db "$DB" --allowed-root "$ROOT" \
 | `image` | 512 文字以下。ダイジェストは `sha256:` + 64 桁の 16 進 |
 | `retryLimit` | 0〜100 |
 | `timeoutSeconds` | 0〜2592000（0 は無制限。§13.1 参照） |
+| `maxRuntimeSeconds` | 0〜2592000（0 は無制限。§13.1 参照） |
 | `array.count` | 1〜10000 |
 | `array.start` | 0 以上 |
 | `array.step` | 1 以上 |
@@ -758,7 +760,7 @@ jobqtop --db "$DB" --allowed-root "$ROOT" \
 | `schedule.time` | `HH:MM`（00:00〜23:59） |
 | dsn / output / error | `.jobque` を含まない。`--allowed-root` 配下（チェック時） |
 
-`retryLimit: 0` は「再試行しない」で無限ではありません。`timeoutSeconds: 0` は無制限、`array.maxConcurrent: 0` は並行無制限、`resources.memory` の空は Docker 実行時 512m です。意味が違うので注意してください。
+`retryLimit: 0` は「再試行しない」で無限ではありません。`timeoutSeconds: 0` / `maxRuntimeSeconds: 0` は無制限、`array.maxConcurrent: 0` は並行無制限、`resources.memory` の空は Docker 実行時 512m です。意味が違うので注意してください。
 
 ## 11. よくあるエラー
 
@@ -853,7 +855,7 @@ spec:
 - この実装は最初のステップのコンテナを監視し、終了すると再試行します。後続ステップへは進みません。複数ステップを書いても、実質最初のステップがサービスとして動きます。
 - `http.server` はコンテナの作業ディレクトリ（`/work`）を配信します。`/work` は試行ごとに作られ、サービスが動いている間は保持されますが、完了時には消えます。永続化するなら、dsn の `outputs` か名前付きボリュームを使ってください。
 - 停止は F9 の「終了」または jobqd の停止です。F12 でエンドポイントと HTTP プローブを確認できます。
-- `retryLimit: 2` はサービスコンテナが異常終了した際の再試行回数です。リースは service では 60 秒ごとに更新されるため、§13.1 の 120 秒制約は適用されません。
+- `retryLimit: 2` はサービスコンテナが異常終了した際の再試行回数です。lease は service / 非 service とも実行中に 30 秒ごとに更新されるため、ここで打ち切られることはありません。実行時間を制限したい場合は `maxRuntimeSeconds` を設定します（§13.1）。
 
 `ports` を公開しない常駐ワーカーも `service: true` で動きます（`network` の既定は `none`）:
 
@@ -892,15 +894,27 @@ spec:
 - イメージ許可リストと公開ポートの可否は、jobqd 起動時のポリシーが最終的に決めます。`submit` / `dry-run` の許可リストは CLI 側の設定なので、jobqd と揃えてください。
 - `--allowed-root` を省略すると、`submit` / `dry-run` では dsn のルート内チェックを行いません。実行は jobqd のルートで検査されます。
 - `--allowed-root` は複数指定できますが、jobqd は先頭の値だけを使います。複数ルートに依存しない構成にしてください。
-- `timeoutSeconds` はジョブ全体の合計ではなく、各ステップの実行時間の上限です（ステップごとに計測）。長いジョブはステップ数を増やしすぎないか、`array` で分割する設計と併用します。
+- `timeoutSeconds` はジョブ全体の合計ではなく、各ステップの実行時間の上限です（ステップごとに計測）。ジョブ全体を縛りたいときは `maxRuntimeSeconds` を使います。長いジョブはステップ数を増やしすぎないか、`array` で分割する設計と併用します。
 - `run` は Docker ランナー専用です。`JOBQUE_RUNNER=local` では実行時にエラーになります。ローカル実行で試すなら `run` を使わず `command` で書いてください。
 - `metadata.name` はジョブ名、定義 ID はファイル名（または `--def-id`）です。`array` のジョブ名は `name[index]` になります。
 
-### 13.1 120 秒のリース制約（重要）
+### 13.1 実行時間の上限（maxRuntimeSeconds / timeoutSeconds）
 
-現行実装では、`service: true` 以外のジョブは実行中のリース（120 秒）を更新しません。1 つのジョブが約 120 秒を超えると `lease expired` で停止し、`retryLimit` があれば再試行、なければ `A`（アーカイブ）になります。`timeoutSeconds` を 3600 にしてもこの制限は避けられません。`service: true` のジョブは 60 秒ごとにリースを更新するため、この制約の対象外です。
+lease（実行権リース、120 秒）はワーカが生きていることの証明です。実行中のジョブは
+service / 非 service を問わず 30 秒ごとに期限を now+120 秒へ更新するため、処理時間が
+120 秒を超えたという理由で止まることはありません（0.15.0 以降）。期限切れが効くのは、
+ワーカが更新を止めた場合（デーモンの強制終了など）の回収です。
 
-長時間のバッチは、1 ジョブあたり 120 秒未満に収まるよう `array` で分割するか、常駐サービスとして実行してください（常駐サービスにできる場合）。再試行しても同じ長時間処理を繰り返すだけで、根本的な解決にはなりません。`timeoutSeconds` は各ステップの上限ですが、このリース制約の方が先に効きます。
+実行時間を制限したいときは、次の 2 つを使い分けます。どちらも省略または 0 で無期限です。
+
+- `maxRuntimeSeconds`: ジョブ全体（全ステップ合計）の上限。試行ごとに計測が始まり、
+  `S` 中断中は止まります。上限に達すると `max runtime exceeded`（一時失敗）になり、
+  `retryLimit` があれば失敗ステップから再試行します。
+- `timeoutSeconds`: 各ステップの上限。ステップごとに計測します。上限に達すると
+  `timeout exceeded`（一時失敗）になります。
+
+上限を省略したジョブは、暴走するとクラスの同時実行枠（`max_concurrent`）を占有し続けます。
+長時間のバッチは `maxRuntimeSeconds` を設定するか、`array` で分割してください。
 
 ### 13.2 この版で確認したこと
 
@@ -920,4 +934,4 @@ spec:
 
 ---
 
-改訂履歴: 2026-12-05、レビューに基づき構成を整理し、論理パス、executionTime、入力の存在、GPU、制限値の適用範囲、例の解説を修正。／2026-12-06、レビュー結果に基づき、配列インデックスの記述、executionTime の「Q=即時」の説明、非ゼロ終了の再試行の説明を修正。／同日、実装修正後の挙動（有効な過去時刻は実行、不正値は Q のまま、非ゼロ終了は再試行しない、相対 --allowed-root はクリーンに失敗）を反映。／2026-12-08、`steps[].volumes` フィールド（名前付きボリューム）を追加し、0.9.0 の実装に合わせて改訂。／同日、`run --entrypoint` を追加（定義側がイメージプロファイルの entrypoint より優先、0.10.0）。／同日、`run -u`/`--user UID:GID` を追加（数値のみ、uid 0 は不可、定義側がプロファイルの user より優先、0.11.0）。／同日、jobqtop 終了時に改行を出力するよう修正（0.11.1）。／2026-12-09、`run --rm`（no-op）と `command` 省略（イメージの ENTRYPOINT / CMD を実行）を追加（0.12.0）。／同日、`run` のオプション許可リストを廃止し、docker run のオプションを検証せずそのまま渡すようにした（0.13.0）。`--rm` と `--name` だけは jobque が後ろで再指定する。／同日、image まで含む完全な `run` 行ではイメージプロファイルと `--user` を適用しないようにした（0.13.1）。／同日、`-d`/`--detach` の service 限定検証を廃止し、docker と同じくそのまま渡すようにした（0.13.2）。／同日、`-d`/`-itd` を書いた定義を service ジョブとして扱うようにした（0.13.3）。／同日、image まで含む完全な `run` 行では jobque の隔離フラグ（`--user`/`--cap-drop`/`--security-opt`）を付けないようにした（0.13.4）。／同日、`run` のフラグ注入対策として危険な docker オプション（`--privileged`、`--network host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。／2026-12-12、DSN テンプレート（`{index}` / `{date}` / `{attempt}` など）、`dependsOn` / `after`、失敗ステップからの再開、`steps[].secrets`（`--secrets-dir`、定義には参照のみ保存）、per-owner クォータ（`--max-running-per-owner` / `--max-active-per-owner`）を追加（0.14.0）。／2026-12-15、目的別のイメージ選定と jobque での実行形を `docs/イメージ別ジョブガイド.md` に追加し、§5.1 から参照。
+改訂履歴: 2026-12-05、レビューに基づき構成を整理し、論理パス、executionTime、入力の存在、GPU、制限値の適用範囲、例の解説を修正。／2026-12-06、レビュー結果に基づき、配列インデックスの記述、executionTime の「Q=即時」の説明、非ゼロ終了の再試行の説明を修正。／同日、実装修正後の挙動（有効な過去時刻は実行、不正値は Q のまま、非ゼロ終了は再試行しない、相対 --allowed-root はクリーンに失敗）を反映。／2026-12-08、`steps[].volumes` フィールド（名前付きボリューム）を追加し、0.9.0 の実装に合わせて改訂。／同日、`run --entrypoint` を追加（定義側がイメージプロファイルの entrypoint より優先、0.10.0）。／同日、`run -u`/`--user UID:GID` を追加（数値のみ、uid 0 は不可、定義側がプロファイルの user より優先、0.11.0）。／同日、jobqtop 終了時に改行を出力するよう修正（0.11.1）。／2026-12-09、`run --rm`（no-op）と `command` 省略（イメージの ENTRYPOINT / CMD を実行）を追加（0.12.0）。／同日、`run` のオプション許可リストを廃止し、docker run のオプションを検証せずそのまま渡すようにした（0.13.0）。`--rm` と `--name` だけは jobque が後ろで再指定する。／同日、image まで含む完全な `run` 行ではイメージプロファイルと `--user` を適用しないようにした（0.13.1）。／同日、`-d`/`--detach` の service 限定検証を廃止し、docker と同じくそのまま渡すようにした（0.13.2）。／同日、`-d`/`-itd` を書いた定義を service ジョブとして扱うようにした（0.13.3）。／同日、image まで含む完全な `run` 行では jobque の隔離フラグ（`--user`/`--cap-drop`/`--security-opt`）を付けないようにした（0.13.4）。／同日、`run` のフラグ注入対策として危険な docker オプション（`--privileged`、`--network host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。／2026-12-12、DSN テンプレート（`{index}` / `{date}` / `{attempt}` など）、`dependsOn` / `after`、失敗ステップからの再開、`steps[].secrets`（`--secrets-dir`、定義には参照のみ保存）、per-owner クォータ（`--max-running-per-owner` / `--max-active-per-owner`）を追加（0.14.0）。／2026-12-15、目的別のイメージ選定と jobque での実行形を `docs/イメージ別ジョブガイド.md` に追加し、§5.1 から参照。／同日、0.15.0 で lease が全ジョブ更新（30 秒ごと）になり 120 秒制約が無くなったため、§13.1 を実行時間の上限（`maxRuntimeSeconds` / `timeoutSeconds`）の説明に置き換え、フィールド表・制限値表・§12.2 の注記を更新。

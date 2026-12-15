@@ -57,6 +57,8 @@ fn main() {
         runner,
         docker: std::env::var("JOBQUE_DOCKER").unwrap_or_else(|_| "docker".into()),
         audit_days: args.audit_days,
+        lease_seconds: jobque_core::model::LEASE_SECONDS,
+        lease_refresh_seconds: jobque_core::model::LEASE_REFRESH_SECONDS,
         allow_local: args.allow_local_runner,
         policy: policy.clone(),
         notify_webhook: args.notify_webhook.clone(),

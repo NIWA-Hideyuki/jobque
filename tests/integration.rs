@@ -196,6 +196,121 @@ spec:
 }
 
 #[test]
+fn max_runtime_caps_the_whole_job() {
+    // maxRuntimeSeconds is one budget for the whole attempt: two 2s steps with
+    // a 3s cap must fail during the second step, not per step (a per-step 3s
+    // cap would let both steps finish).
+    std::env::set_var("JOBQUE_RUNNER", "local");
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: runtime-cap }
+spec:
+  class: batch
+  maxRuntimeSeconds: 3
+  output: /tmp/jobque-maxruntime.log
+  steps:
+    - name: one
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 2"]
+    - name: two
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 2"]
+"#));
+    let id = &ids[0];
+    let mut cfg = RunnerConfig::new(&unique_root());
+    cfg.allow_local = true;
+    cfg.poll_ms = 100;
+    d.set_fields(id, &[("state", "R".into())]).unwrap();
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    assert_eq!(j.max_runtime_seconds, Some(3), "cap must survive submission");
+    assert_eq!(j.state, JobState::A, "expected archive after the cap, got {}", j.state);
+    assert_eq!(j.exit_status, Some(-1));
+    let reasons: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(id.as_str()), None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "fail")
+        .map(|r| r.detail)
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("max runtime exceeded")),
+        "audit must name the cap: {reasons:?}"
+    );
+}
+
+#[test]
+fn a_live_worker_renews_the_lease_for_a_non_service_job() {
+    // The lease is a liveness token. A running non-service job renews it, so a
+    // job that outlives a single lease lifetime still completes; only a worker
+    // that stops renewing (crash) is reclaimed.
+    std::env::set_var("JOBQUE_RUNNER", "local");
+    let d = db();
+    let ids = submit(&d, &spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: lease-renew }
+spec:
+  class: batch
+  output: /tmp/jobque-lease-renew.log
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/sh", "-c", "sleep 5"]
+"#));
+    let id = &ids[0];
+    let mut cfg = RunnerConfig::new(&unique_root());
+    cfg.allow_local = true;
+    cfg.lease_seconds = 3;
+    cfg.lease_refresh_seconds = 1;
+    // A lease that expires while the job is still running: without renewal the
+    // loop would archive it with "lease expired" after ~3s.
+    let short = jobque_core::util::iso_from(jobque_core::util::epoch_now() + 3);
+    d.set_fields(id, &[("state", "R".into()), ("lease_expires_at", short)]).unwrap();
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    // A successful job passes C and is archived, so A with exit 0 is the
+    // success shape; the point is that no "lease expired" fail happened.
+    assert_eq!(j.state, JobState::A, "expected archive after success, got {}", j.state);
+    assert_eq!(j.exit_status, Some(0), "the step must have finished");
+    let details: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(id.as_str()), None)
+        .unwrap()
+        .into_iter()
+        .map(|r| format!("{} {}", r.action, r.detail))
+        .collect();
+    assert!(
+        !details.iter().any(|r| r.contains("lease expired")),
+        "a live worker must not expire its own lease: {details:?}"
+    );
+
+    // Control: with renewal disabled (interval beyond the lease) the same job
+    // must die with "lease expired", so the success above is caused by the
+    // renewal and not by a lost lease check.
+    d.set_fields(
+        id,
+        &[("state", "R".into()), ("lease_expires_at", jobque_core::util::iso_from(jobque_core::util::epoch_now() + 2))],
+    )
+    .unwrap();
+    cfg.lease_refresh_seconds = 3600;
+    exec::run_job(&d, id, &cfg).unwrap();
+    let j = d.get_job(id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A, "without renewal the cap applies: {}", j.state);
+    let details: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(id.as_str()), None)
+        .unwrap()
+        .into_iter()
+        .map(|r| format!("{} {}", r.action, r.detail))
+        .collect();
+    assert!(
+        details.iter().any(|r| r.contains("lease expired")),
+        "control run must record lease expired: {details:?}"
+    );
+}
+
+#[test]
 fn periodic_schedule_fires_a_job() {
     let d = db();
     let td = std::env::temp_dir().join(format!("jqcat-{}-{}", std::process::id(), SEQ.load(Ordering::SeqCst)));

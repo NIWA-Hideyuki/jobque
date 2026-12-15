@@ -549,6 +549,9 @@ impl App {
             format!("hold_types: {}   rerunable: {}", holds, j.rerunable),
             format!("resources: cpu={} mem={} gpu={} workdir={}",
                 j.resources_cpu, j.resources_memory.as_deref().unwrap_or("-"), j.resources_gpu, j.working_dir),
+            format!("limits: timeout={}s/step  maxRuntime={}s/job",
+                j.timeout_seconds.map(|n| format!("{n}")).unwrap_or_else(|| "unlimited".into()),
+                j.max_runtime_seconds.map(|n| format!("{n}")).unwrap_or_else(|| "unlimited".into())),
         ];
         if !paths.is_empty() {
             info.push(format!("resolved dsn paths (allowed-root = {})", if root.is_empty() { "-" } else { root }));

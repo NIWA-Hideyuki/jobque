@@ -31,6 +31,13 @@ pub struct RunnerConfig {
     pub runner: String,
     pub docker: String,
     pub audit_days: i64,
+    /// Lease lifetime in seconds. A running job renews it every
+    /// `lease_refresh_seconds`; only a job whose worker stopped renewing is
+    /// reclaimed after this window (crash recovery).
+    pub lease_seconds: i64,
+    /// Renewal interval for the lease of a running job (all jobs, not only
+    /// services). Must be well below `lease_seconds`.
+    pub lease_refresh_seconds: i64,
     /// UNSAFE: opt in to the local runner, which executes submitted commands
     /// directly on the host without any container boundary. Defaults to false;
     /// jobqd sets it from an explicit `--allow-local-runner` flag. The env var
@@ -54,6 +61,8 @@ impl RunnerConfig {
             runner: std::env::var("JOBQUE_RUNNER").unwrap_or_else(|_| "docker".into()),
             docker: std::env::var("JOBQUE_DOCKER").unwrap_or_else(|_| "docker".into()),
             audit_days: DEFAULT_AUDIT_DAYS,
+            lease_seconds: LEASE_SECONDS,
+            lease_refresh_seconds: LEASE_REFRESH_SECONDS,
             allow_local: std::env::var("JOBQUE_ALLOW_LOCAL_RUNNER")
                 .map(|v| v == "1")
                 .unwrap_or(false),
@@ -69,6 +78,46 @@ impl RunnerConfig {
         self.policy = policy;
         self
     }
+}
+
+/// Wall clock that stops while a job is suspended (F9). Per-step timeouts and
+/// the job-wide runtime cap use `elapsed()`, so a suspension neither consumes
+/// nor extends their budget.
+#[derive(Debug)]
+struct ActiveClock {
+    since: Instant,
+    active: Duration,
+    paused_at: Option<Instant>,
+}
+
+impl ActiveClock {
+    fn new() -> Self {
+        Self { since: Instant::now(), active: Duration::ZERO, paused_at: None }
+    }
+    fn pause(&mut self) {
+        if self.paused_at.is_none() {
+            self.active += self.since.elapsed();
+            self.paused_at = Some(Instant::now());
+        }
+    }
+    fn resume(&mut self) {
+        if self.paused_at.take().is_some() {
+            self.since = Instant::now();
+        }
+    }
+    fn elapsed(&self) -> Duration {
+        match self.paused_at {
+            Some(_) => self.active,
+            None => self.active + self.since.elapsed(),
+        }
+    }
+}
+
+/// Container to pause for F9. A service keeps the id captured from
+/// `docker run -d`; a foreground (non-service) run has no captured id, so use
+/// the unique `jq_<seq>_<attempt>_<step>` name jobque gave `docker run`.
+fn pause_target<'a>(child_id: &'a str, container_name: &'a str) -> &'a str {
+    if child_id.is_empty() { container_name } else { child_id }
 }
 
 fn scratch_root(cfg: &RunnerConfig) -> PathBuf {
@@ -735,6 +784,9 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
     } else {
         0
     };
+    // The runtime cap is measured per attempt, over the whole job (all steps),
+    // and starts when execution starts -- queue time does not count.
+    let mut job_clock = ActiveClock::new();
     for (si, step) in job.steps.clone().iter().enumerate().skip(start_step) {
         let workdir = if step.working_dir.is_empty() {
             "/work".to_string()
@@ -1035,18 +1087,29 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
             set_fields(db, job_id, &[("container_id", child_id.clone())]);
         }
 
-        let started = Instant::now();
+        let mut step_clock = ActiveClock::new();
         let mut last_lease = Instant::now();
         let mut paused = false;
         let success: bool = loop {
             std::thread::sleep(Duration::from_millis(cfg.poll_ms.max(10)));
             let st = state(db, job_id).unwrap_or(JobState::A);
             if st == JobState::S && !paused {
-                let _ = container_pause(cfg, &child_id);
+                let _ = container_pause(cfg, pause_target(&child_id, &container_name));
                 paused = true;
+                job_clock.pause();
+                step_clock.pause();
             } else if st != JobState::S && paused {
-                let _ = container_unpause(cfg, &child_id);
+                let _ = container_unpause(cfg, pause_target(&child_id, &container_name));
                 paused = false;
+                job_clock.resume();
+                step_clock.resume();
+                // A suspension is not worker death: hand the lease a full
+                // lifetime again instead of expiring on the first poll after
+                // a resume that outlived the old deadline.
+                let lease = iso_from(epoch_now() + cfg.lease_seconds);
+                set_fields(db, job_id, &[("lease_expires_at", lease.clone())]);
+                job.lease_expires_at = Some(lease);
+                last_lease = Instant::now();
             }
             if matches!(st, JobState::A | JobState::C | JobState::E | JobState::T) {
                 cleanup_container(cfg, &child_id, &container_name);
@@ -1055,8 +1118,25 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                 }
                 return Ok(());
             }
+            if let Some(max_rt) = job.max_runtime_seconds {
+                if !paused && max_rt > 0 && job_clock.elapsed().as_secs() as i64 >= max_rt {
+                    cleanup_container(cfg, &child_id, &container_name);
+                    if let Some(c) = child.as_mut() {
+                        let _ = c.kill();
+                    }
+                    return fail(
+                        db,
+                        cfg,
+                        &job,
+                        Outcome::Transient,
+                        "max runtime exceeded",
+                        -1,
+                        si,
+                    );
+                }
+            }
             if let Some(timeout) = job.timeout_seconds {
-                if timeout > 0 && started.elapsed().as_secs() as i64 >= timeout {
+                if !paused && timeout > 0 && step_clock.elapsed().as_secs() as i64 >= timeout {
                     cleanup_container(cfg, &child_id, &container_name);
                     if let Some(c) = child.as_mut() {
                         let _ = c.kill();
@@ -1075,15 +1155,18 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                     }
                 }
             }
-            if job.service
-                && !child_id.is_empty()
-                && last_lease.elapsed().as_secs() >= SERVICE_LEASE_SECONDS as u64
+            // Every running job renews its own lease. The lease proves that a
+            // worker is alive (crash recovery); it is not a runtime cap. The
+            // runtime limits are `maxRuntimeSeconds` (whole job) and
+            // `timeoutSeconds` (each step).
+            if !paused
+                && last_lease.elapsed().as_secs() >= cfg.lease_refresh_seconds.max(1) as u64
             {
-                let lease = iso_from(epoch_now() + LEASE_SECONDS);
+                let lease = iso_from(epoch_now() + cfg.lease_seconds);
                 set_fields(db, job_id, &[("lease_expires_at", lease.clone())]);
                 // The loop below checks job.lease_expires_at, so the in-memory
                 // lease must advance with the refreshed DB row or the refresh
-                // would have no effect and the 120s limit would still fire.
+                // would have no effect and the lease would still expire.
                 job.lease_expires_at = Some(lease);
                 last_lease = Instant::now();
             }
@@ -1370,6 +1453,36 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn active_clock_stops_while_paused() {
+        let mut c = ActiveClock::new();
+        std::thread::sleep(Duration::from_millis(60));
+        let before = c.elapsed();
+        assert!(before >= Duration::from_millis(40), "elapsed must grow: {before:?}");
+        c.pause();
+        std::thread::sleep(Duration::from_millis(80));
+        let frozen = c.elapsed();
+        assert!(frozen <= before + Duration::from_millis(20), "pause must freeze: {before:?} -> {frozen:?}");
+        c.resume();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(c.elapsed() >= frozen + Duration::from_millis(40), "resume must continue");
+        // A second pause/resume cycle accumulates instead of resetting.
+        let mark = c.elapsed();
+        c.pause();
+        std::thread::sleep(Duration::from_millis(40));
+        c.resume();
+        assert!(c.elapsed() >= mark, "cycles must not rewind");
+    }
+
+    #[test]
+    fn pause_target_prefers_the_captured_container_id() {
+        assert_eq!(pause_target("abc123", "jq_7_1_0"), "abc123");
+        // A foreground (non-service) run has no captured id: the unique
+        // tracking name is what docker knows the container by.
+        assert_eq!(pause_target("", "jq_7_1_0"), "jq_7_1_0");
+    }
+
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

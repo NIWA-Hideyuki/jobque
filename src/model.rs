@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub const VERSION: &str = "0.14.0";
+pub const VERSION: &str = "0.15.0";
 pub const ID_SUFFIX: &str = ".jobque.local";
 pub const DEFAULT_DB: &str = "~/.local/state/jobque/jobque.db";
 pub const DEFAULT_SOCK: &str = "~/.local/state/jobque/jobqd.sock";
@@ -14,8 +14,13 @@ pub const DEFAULT_METRICS: &str = "~/.local/state/jobque/metrics.prom";
 pub const DEFAULT_AUDIT_DAYS: i64 = 90;
 pub const IDLE_AGING_SECONDS: i64 = 60;
 pub const MAX_AGING: i64 = 5;
+/// Lease lifetime. The lease is a worker-liveness token, not a runtime cap:
+/// a running job renews it (see `LEASE_REFRESH_SECONDS`) and only a job whose
+/// worker stopped renewing (crash, kill -9) is reclaimed after this window.
 pub const LEASE_SECONDS: i64 = 120;
-pub const SERVICE_LEASE_SECONDS: i64 = 60;
+/// How often a running job renews its lease. Three missed renewals still fit
+/// inside `LEASE_SECONDS`, so a slow DB write does not expire a live job.
+pub const LEASE_REFRESH_SECONDS: i64 = 30;
 
 /// Job state codes from spec 4.3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -235,6 +240,10 @@ pub struct JobSpec {
     pub execution_time: Option<String>,
     pub retry_limit: i64,
     pub timeout_seconds: Option<i64>,
+    /// Wall-clock cap for one attempt of the whole job (all steps), excluding
+    /// time spent suspended. `None` means unlimited. Distinct from
+    /// `timeout_seconds`, which is measured per step.
+    pub max_runtime_seconds: Option<i64>,
     pub rerunable: bool,
     pub hold: bool,
     pub output: Option<String>,
@@ -267,6 +276,7 @@ pub struct Job {
     pub execution_time: Option<String>,
     pub lease_expires_at: Option<String>,
     pub timeout_seconds: Option<i64>,
+    pub max_runtime_seconds: Option<i64>,
     pub suspended_at: Option<String>,
     pub submitted_at: String,
     pub queued_at: String,
