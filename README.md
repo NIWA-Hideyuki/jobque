@@ -180,7 +180,8 @@ unit のパス置換と 0600 権限を確認済み。既存 DB に対しては `
 ## 仕様との差分・未実装（率直な記載）
 
 運用手順は `docs/jobque使用手引書.md`、実装の詳細は `docs/実装仕様.md`、
-セキュリティ監査と対応は `docs/security_review.md` に記録済み。残る差分は以下のとおり。
+セキュリティ監査と対応は `docs/security_review.md`、目的別のイメージ選定と
+できる仕事は `docs/イメージ別ジョブガイド.md` に記録済み。残る差分は以下のとおり。
 
 - TUI は仕様 7-7 の「C + ncurses」ではなく crossterm で実装した（Rust 書き直しに伴う置換）。
   `c` は旧 jobqctl の操作を集約した制御パネルに割り当てた。F11 は Windows Terminal が

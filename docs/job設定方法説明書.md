@@ -4,10 +4,10 @@
 | --- | --- |
 | 文書名 | jobque ジョブ定義 YAML 設定方法 |
 | バージョン | 0.14.0（`src/model.rs` の `VERSION` と一致） |
-| 作成日 / 改訂 | 2026-12-05 / 2026-12-12（0.14.0 改訂） |
+| 作成日 / 改訂 | 2026-12-05 / 2026-12-15（0.14.0 改訂、イメージ別ガイド参照を追加） |
 | ステータス | 現行（実装済み動作に基づく） |
 | 対象 | 単一ホストで動く jobque 0.14.0（`jobqd` / `jobqtop`） |
-| 関連資料 | `docs/実装仕様.md` §3、`docs/jobque使用手引書.md` §5.3、`examples/defs/` |
+| 関連資料 | `docs/実装仕様.md` §3、`docs/jobque使用手引書.md` §5.3、`docs/イメージ別ジョブガイド.md`、`examples/defs/` |
 
 この文書は、ジョブ定義 YAML の書き方を、実務で迷いやすい点（パスの意味、検証と投入の違い、データの受け渡し、例の意図）を軸にまとめたものです。検証の厳密な順序や内部実装は `docs/実装仕様.md` §3 を参照してください。動作確認済みの定義は `examples/defs/` にあります。
 
@@ -235,6 +235,10 @@ jobqtop image remove ubuntu:22.04  # 解除（audit に image_remove）
 `image add` の値は Docker 参照として検証され、許可リスト用の `repo:*` 形式だけが追加で
 使えます。削除できるのはユーザー追加分のみで、jobqd 起動時フラグ由来の許可は変わりません。
 ユーザー追加分を無効化したい運用は jobqd と jobqtop の両方に `--no-user-images` を渡します。
+
+目的別のイメージ選定（科学技術計算、AI/ML、ビルド基盤、Web 開発、GUI、最適化）と、
+それぞれで何ができるか、batch / service のどちらで使うかは `docs/イメージ別ジョブガイド.md` を
+参照してください。
 
 `image` は Docker のオプション注入を防ぐため、`-` で始まる値、空白、シェルメタ文字を拒否します。`--privileged` のような値は書けません。`run` にイメージを含めても同じ検証です。
 
@@ -916,4 +920,4 @@ spec:
 
 ---
 
-改訂履歴: 2026-12-05、レビューに基づき構成を整理し、論理パス、executionTime、入力の存在、GPU、制限値の適用範囲、例の解説を修正。／2026-12-06、レビュー結果に基づき、配列インデックスの記述、executionTime の「Q=即時」の説明、非ゼロ終了の再試行の説明を修正。／同日、実装修正後の挙動（有効な過去時刻は実行、不正値は Q のまま、非ゼロ終了は再試行しない、相対 --allowed-root はクリーンに失敗）を反映。／2026-12-08、`steps[].volumes` フィールド（名前付きボリューム）を追加し、0.9.0 の実装に合わせて改訂。／同日、`run --entrypoint` を追加（定義側がイメージプロファイルの entrypoint より優先、0.10.0）。／同日、`run -u`/`--user UID:GID` を追加（数値のみ、uid 0 は不可、定義側がプロファイルの user より優先、0.11.0）。／同日、jobqtop 終了時に改行を出力するよう修正（0.11.1）。／2026-12-09、`run --rm`（no-op）と `command` 省略（イメージの ENTRYPOINT / CMD を実行）を追加（0.12.0）。／同日、`run` のオプション許可リストを廃止し、docker run のオプションを検証せずそのまま渡すようにした（0.13.0）。`--rm` と `--name` だけは jobque が後ろで再指定する。／同日、image まで含む完全な `run` 行ではイメージプロファイルと `--user` を適用しないようにした（0.13.1）。／同日、`-d`/`--detach` の service 限定検証を廃止し、docker と同じくそのまま渡すようにした（0.13.2）。／同日、`-d`/`-itd` を書いた定義を service ジョブとして扱うようにした（0.13.3）。／同日、image まで含む完全な `run` 行では jobque の隔離フラグ（`--user`/`--cap-drop`/`--security-opt`）を付けないようにした（0.13.4）。／同日、`run` のフラグ注入対策として危険な docker オプション（`--privileged`、`--network host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。／2026-12-12、DSN テンプレート（`{index}` / `{date}` / `{attempt}` など）、`dependsOn` / `after`、失敗ステップからの再開、`steps[].secrets`（`--secrets-dir`、定義には参照のみ保存）、per-owner クォータ（`--max-running-per-owner` / `--max-active-per-owner`）を追加（0.14.0）。
+改訂履歴: 2026-12-05、レビューに基づき構成を整理し、論理パス、executionTime、入力の存在、GPU、制限値の適用範囲、例の解説を修正。／2026-12-06、レビュー結果に基づき、配列インデックスの記述、executionTime の「Q=即時」の説明、非ゼロ終了の再試行の説明を修正。／同日、実装修正後の挙動（有効な過去時刻は実行、不正値は Q のまま、非ゼロ終了は再試行しない、相対 --allowed-root はクリーンに失敗）を反映。／2026-12-08、`steps[].volumes` フィールド（名前付きボリューム）を追加し、0.9.0 の実装に合わせて改訂。／同日、`run --entrypoint` を追加（定義側がイメージプロファイルの entrypoint より優先、0.10.0）。／同日、`run -u`/`--user UID:GID` を追加（数値のみ、uid 0 は不可、定義側がプロファイルの user より優先、0.11.0）。／同日、jobqtop 終了時に改行を出力するよう修正（0.11.1）。／2026-12-09、`run --rm`（no-op）と `command` 省略（イメージの ENTRYPOINT / CMD を実行）を追加（0.12.0）。／同日、`run` のオプション許可リストを廃止し、docker run のオプションを検証せずそのまま渡すようにした（0.13.0）。`--rm` と `--name` だけは jobque が後ろで再指定する。／同日、image まで含む完全な `run` 行ではイメージプロファイルと `--user` を適用しないようにした（0.13.1）。／同日、`-d`/`--detach` の service 限定検証を廃止し、docker と同じくそのまま渡すようにした（0.13.2）。／同日、`-d`/`-itd` を書いた定義を service ジョブとして扱うようにした（0.13.3）。／同日、image まで含む完全な `run` 行では jobque の隔離フラグ（`--user`/`--cap-drop`/`--security-opt`）を付けないようにした（0.13.4）。／同日、`run` のフラグ注入対策として危険な docker オプション（`--privileged`、`--network host`、ホストパス `-v`、`-p`、`-u 0:0` など）を検証時に拒否するようにした（0.13.5）。／2026-12-10、`run` の拒否リスト漏れを修正（`--use-api-socket`、`--pid container:`、`--ipc container:` / `--ipc shareable`、`--log-driver` / `--log-opt`、`--label jobque.*`）。`--rm` / `--name` に加えて `jobque.*` ラベルも定義の後ろで再指定する（0.13.6）。／2026-12-12、DSN テンプレート（`{index}` / `{date}` / `{attempt}` など）、`dependsOn` / `after`、失敗ステップからの再開、`steps[].secrets`（`--secrets-dir`、定義には参照のみ保存）、per-owner クォータ（`--max-running-per-owner` / `--max-active-per-owner`）を追加（0.14.0）。／2026-12-15、目的別のイメージ選定と jobque での実行形を `docs/イメージ別ジョブガイド.md` に追加し、§5.1 から参照。
