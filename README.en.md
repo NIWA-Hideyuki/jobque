@@ -8,9 +8,11 @@ schedules them by class and priority, and lets you watch and control everything
 from an htop-style TUI.
 
 It is deliberately **not** a DAG platform, a Kubernetes replacement, or a
-distributed cluster scheduler. The target is one Linux box (a workstation or a
-lab server) running jobs for roughly 1–20 people, with an auditable SQLite
-store and no external control plane.
+distributed cluster scheduler. It does provide lightweight dependency-edge
+orchestration (`dependsOn` / `after`): ordered execution with explicit failure
+policies, not dynamic graph generation. The target is one Linux box (a
+workstation or a lab server) running jobs for roughly 1–20 people, with an
+auditable SQLite store and no external control plane.
 
 ## Why jobque
 
@@ -54,13 +56,31 @@ with a different UID can work through the API. Terminal notifications go to a
 Slack-compatible webhook and/or email, so success and failure are visible
 outside the queue.
 
+### Lightweight orchestration with dependency edges
+`dependsOn` / `after` let you declare execution order in YAML. A child stays
+`Q` and consumes no slot until every edge succeeds. The orchestration scope is
+deliberately limited to declared edges: no conditional branches or dynamic
+graph generation, but the daemon gives the wait reasons and terminal policies
+one consistent treatment.
+
+- Cycles fail all queued members (`A`/125) after the grace period;
+  `spec.dependencyTimeoutSeconds` finalizes as `A`/124;
+  `spec.onDependencyFailure: fail` turns failed parents or barrier failures
+  into `A`/125, and a deleted `after` target is always 125. The default
+  `wait` leaves the child queued and only diagnoses it.
+- `spec.array.barrier: true` waits for every element; a `service: true` parent
+  satisfies the edge while `R`. Use `jobqtop deps`, `explain`, the TUI `Q!`
+  marker, audit actions, metrics, and `dependency` / `stuck` notifications to
+  see exactly where a workflow is waiting.
+- `dependsOn` follows the newest job of a definition; `after` pins a job id.
+  jobque never auto-retries the parent.
+
 ### Features for a small team
-`dependsOn` / `after` dependencies, DSN templates (`{index}`, `{date}`,
-`{attempt}` and more), resume at the failed step, `steps[].secrets`, and
-per-owner running/active quotas are built in. Together with class-weighted WRR,
-configured quotas stop one person's large array from occupying the shared
-server indefinitely. Application-specific checkpoints remain the job
-definition's responsibility.
+DSN templates (`{index}`, `{date}`, `{attempt}` and more), resume at the failed
+step, `steps[].secrets`, and per-owner running/active quotas are built in.
+Together with class-weighted WRR, configured quotas stop one person's large
+array from occupying the shared server indefinitely. Application-specific
+checkpoints remain the job definition's responsibility.
 
 ### Distribution and license
 Static musl binaries (`make dist`) and a Docker image (`make docker-build`) are
