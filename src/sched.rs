@@ -76,7 +76,12 @@ fn map_job_row(r: &rusqlite::Row<'_>) -> std::result::Result<Job, rusqlite::Erro
         priority: r.get("priority")?, state: JobState::from_code(&state).unwrap_or(JobState::Q),
         execution_time: r.get("execution_time")?, lease_expires_at: r.get("lease_expires_at")?,
         timeout_seconds: r.get("timeout_seconds")?,
-        max_runtime_seconds: r.get("max_runtime_seconds")?, suspended_at: r.get("suspended_at")?,
+        max_runtime_seconds: r.get("max_runtime_seconds")?,
+        dependency_timeout_seconds: r.get("dependency_timeout_seconds")?,
+        on_dependency_failure: r
+            .get::<_, Option<String>>("on_dependency_failure")?
+            .unwrap_or_else(|| "wait".into()),
+        suspended_at: r.get("suspended_at")?,
         submitted_at: r.get("submitted_at")?, queued_at: r.get("queued_at")?, updated_at: r.get("updated_at")?,
         started_at: r.get("started_at")?, finished_at: r.get("finished_at")?, worker_pid: r.get("worker_pid")?,
         container_id: r.get("container_id")?, attempt: r.get("attempt")?, resources_cpu: r.get("resources_cpu")?,
@@ -92,6 +97,8 @@ fn map_job_row(r: &rusqlite::Row<'_>) -> std::result::Result<Job, rusqlite::Erro
         service: r.get::<_, i64>("service")? != 0, definition_id: r.get("definition_id")?,
         trigger: Trigger::from_str(&trigger).unwrap_or(Trigger::Manual), schedule_run: r.get("schedule_run")?,
         array_id: r.get("array_id")?, array_index: r.get("array_index")?,
+        array_count: r.get("array_count")?,
+        array_barrier: r.get::<_, i64>("array_barrier")? != 0,
     })
 }
 
@@ -266,6 +273,12 @@ pub fn explain_with(db: &Db, job_id: &str, sched: Option<&Scheduler>) -> Result<
         }
         for r in crate::deps::additional_reasons(&conn, &j).unwrap_or_default() {
             reasons.push(r);
+        }
+        if let Some(limit) = j.dependency_timeout_seconds.filter(|t| *t > 0) {
+            reasons.push(format!("dependency timeout: {}s", limit));
+        }
+        if j.on_dependency_failure == "fail" {
+            reasons.push("onDependencyFailure: fail".into());
         }
         if let Some(r) = array_quota_block(&conn, &j).unwrap_or(None) {
             reasons.push(r);

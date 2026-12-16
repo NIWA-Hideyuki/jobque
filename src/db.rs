@@ -12,7 +12,7 @@ use crate::util::{iso_now, home_expand};
 pub type Result<T> = std::result::Result<T, String>;
 
 const SCHEMA: &[&str] = &[
-"CREATE TABLE IF NOT EXISTS jobs ( job_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, job_name TEXT NOT NULL, owner TEXT NOT NULL, owner_uid INTEGER NOT NULL, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, execution_time TEXT, lease_expires_at TEXT, timeout_seconds INTEGER, max_runtime_seconds INTEGER, suspended_at TEXT, submitted_at TEXT NOT NULL, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, worker_pid INTEGER, container_id TEXT, attempt INTEGER NOT NULL DEFAULT 1, resume_step INTEGER NOT NULL DEFAULT 0, deps TEXT NOT NULL DEFAULT '[]', resources_cpu INTEGER NOT NULL DEFAULT 0, resources_memory TEXT, resources_gpu INTEGER NOT NULL DEFAULT 0, rerunable INTEGER NOT NULL DEFAULT 1, retry_limit INTEGER NOT NULL DEFAULT 0, hold_types TEXT, exit_status INTEGER, environment TEXT NOT NULL DEFAULT '{}', steps TEXT NOT NULL, working_dir TEXT NOT NULL DEFAULT '/work', output_path TEXT, error_path TEXT, join_mode TEXT, service INTEGER NOT NULL DEFAULT 0, definition_id TEXT, trigger TEXT NOT NULL CHECK(trigger IN ('manual','schedule')), schedule_run INTEGER, array_id TEXT, array_index INTEGER)",
+"CREATE TABLE IF NOT EXISTS jobs ( job_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, job_name TEXT NOT NULL, owner TEXT NOT NULL, owner_uid INTEGER NOT NULL, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, execution_time TEXT, lease_expires_at TEXT, timeout_seconds INTEGER, max_runtime_seconds INTEGER, suspended_at TEXT, submitted_at TEXT NOT NULL, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, worker_pid INTEGER, container_id TEXT, attempt INTEGER NOT NULL DEFAULT 1, resume_step INTEGER NOT NULL DEFAULT 0, deps TEXT NOT NULL DEFAULT '[]', resources_cpu INTEGER NOT NULL DEFAULT 0, resources_memory TEXT, resources_gpu INTEGER NOT NULL DEFAULT 0, rerunable INTEGER NOT NULL DEFAULT 1, retry_limit INTEGER NOT NULL DEFAULT 0, hold_types TEXT, exit_status INTEGER, environment TEXT NOT NULL DEFAULT '{}', steps TEXT NOT NULL, working_dir TEXT NOT NULL DEFAULT '/work', output_path TEXT, error_path TEXT, join_mode TEXT, service INTEGER NOT NULL DEFAULT 0, definition_id TEXT, trigger TEXT NOT NULL CHECK(trigger IN ('manual','schedule')), schedule_run INTEGER, array_id TEXT, array_index INTEGER, dependency_timeout_seconds INTEGER, on_dependency_failure TEXT NOT NULL DEFAULT 'wait', array_count INTEGER, array_barrier INTEGER NOT NULL DEFAULT 0)",
 "CREATE INDEX IF NOT EXISTS idx_jobs_state_class ON jobs(state,class)",
 "CREATE INDEX IF NOT EXISTS idx_jobs_def_state ON jobs(definition_id,state)",
 "CREATE TABLE IF NOT EXISTS queues ( class TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL, weight INTEGER NOT NULL DEFAULT 1, description TEXT )",
@@ -48,6 +48,7 @@ const JOB_FIELDS: &[&str] = &[
     "container_id", "attempt", "resume_step", "deps", "resources_cpu", "resources_memory", "resources_gpu",
     "rerunable", "retry_limit", "hold_types", "exit_status", "environment", "steps",
     "working_dir", "output_path", "error_path", "join_mode", "service", "definition_id", "trigger", "schedule_run", "array_id", "array_index",
+    "dependency_timeout_seconds", "on_dependency_failure", "array_count", "array_barrier",
     "priority", "owner_uid", "owner", "class", "job_name",
 ];
 
@@ -115,7 +116,11 @@ impl Db {
                                ("join_mode", "TEXT"), ("service", "INTEGER NOT NULL DEFAULT 0"),
                                ("resume_step", "INTEGER NOT NULL DEFAULT 0"),
                                ("deps", "TEXT NOT NULL DEFAULT '[]'"),
-                               ("max_runtime_seconds", "INTEGER")] {
+                               ("max_runtime_seconds", "INTEGER"),
+                               ("dependency_timeout_seconds", "INTEGER"),
+                               ("on_dependency_failure", "TEXT NOT NULL DEFAULT 'wait'"),
+                               ("array_count", "INTEGER"),
+                               ("array_barrier", "INTEGER NOT NULL DEFAULT 0")] {
                 if !cols.contains(col) {
                     c.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {} {}", col, ddl))
                         .map_err(|e| format!("migrate {}: {}", col, e))?;
@@ -205,7 +210,12 @@ impl Db {
             state: JobState::from_code(&state).unwrap_or(JobState::Q),
             execution_time: r.get("execution_time")?, lease_expires_at: r.get("lease_expires_at")?,
             timeout_seconds: r.get("timeout_seconds")?,
-            max_runtime_seconds: r.get("max_runtime_seconds")?, suspended_at: r.get("suspended_at")?,
+            max_runtime_seconds: r.get("max_runtime_seconds")?,
+            dependency_timeout_seconds: r.get("dependency_timeout_seconds")?,
+            on_dependency_failure: r
+                .get::<_, Option<String>>("on_dependency_failure")?
+                .unwrap_or_else(|| "wait".into()),
+            suspended_at: r.get("suspended_at")?,
             submitted_at: r.get("submitted_at")?, queued_at: r.get("queued_at")?,
             updated_at: r.get("updated_at")?, started_at: r.get("started_at")?,
             finished_at: r.get("finished_at")?, worker_pid: r.get("worker_pid")?,
@@ -225,10 +235,12 @@ impl Db {
             trigger: Trigger::from_str(&trigger).unwrap_or(Trigger::Manual),
             schedule_run: r.get("schedule_run")?, array_id: r.get("array_id")?,
             array_index: r.get("array_index")?,
+            array_count: r.get("array_count")?,
+            array_barrier: r.get::<_, i64>("array_barrier")? != 0,
         })
     }
 
-    const JOB_COLS: &'static str = "job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,max_runtime_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index";
+    const JOB_COLS: &'static str = "job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,max_runtime_seconds,dependency_timeout_seconds,on_dependency_failure,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index,array_count,array_barrier";
 
     pub fn get_job(&self, id: &str) -> Result<Option<Job>> {
         let c = self.conn.lock().unwrap();
@@ -265,7 +277,7 @@ impl Db {
     }
 
     pub fn insert_job_tx(c: &Connection, j: &Job) -> Result<()> {
-        c.execute("INSERT INTO jobs (job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,max_runtime_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42)",
+        c.execute("INSERT INTO jobs (job_id,seq,job_name,owner,owner_uid,class,priority,state,execution_time,lease_expires_at,timeout_seconds,max_runtime_seconds,suspended_at,submitted_at,queued_at,updated_at,started_at,finished_at,worker_pid,container_id,attempt,resume_step,deps,resources_cpu,resources_memory,resources_gpu,rerunable,retry_limit,hold_types,exit_status,environment,steps,working_dir,output_path,error_path,join_mode,service,definition_id,trigger,schedule_run,array_id,array_index,dependency_timeout_seconds,on_dependency_failure,array_count,array_barrier) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46)",
             params![
                 j.job_id, j.seq, j.job_name, j.owner, j.owner_uid as i64, j.class, j.priority,
                 j.state.code(), j.execution_time, j.lease_expires_at, j.timeout_seconds, j.max_runtime_seconds, j.suspended_at,
@@ -278,6 +290,7 @@ impl Db {
                 j.exit_status, serde_json::to_string(&j.environment).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&j.steps).unwrap_or_else(|_| "[]".into()),
                 j.working_dir, j.output_path, j.error_path, j.join_mode, j.service as i64, j.definition_id, j.trigger.as_str(), j.schedule_run, j.array_id, j.array_index,
+                j.dependency_timeout_seconds, j.on_dependency_failure, j.array_count, j.array_barrier as i64,
             ]).map_err(|e| e.to_string())?;
         Ok(())
     }

@@ -51,6 +51,23 @@ spec:
     r = subprocess.run([os.path.join(BIN, "jobqtop"), "--db", db, "submit", yml],
                        capture_output=True, text=True, check=True)
     job_id = r.stdout.strip().split()[-1]
+    # A second queued job with no prior dependency stays Q and must render the
+    # TUI's dependency-stuck marker (`Q!`) plus the header counter.
+    stuck_yml = os.path.join(td, "stuck.yaml")
+    with open(stuck_yml, "w") as f:
+        f.write("""apiVersion: jobque/v1
+kind: Job
+metadata: { name: tui-stuck }
+spec:
+  dependsOn: [ghost-parent]
+  steps:
+    - name: main
+      image: alpine
+      command: ["/bin/echo", "stuck"]
+""")
+    subprocess.run([os.path.join(BIN, "jobqtop"), "--db", db, "submit",
+                    "--def-id", "tui-stuck", stuck_yml],
+                   capture_output=True, text=True, check=True)
 
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 160, 0, 0))
@@ -67,6 +84,8 @@ spec:
         assert "tui-smoke" in screen, screen[-2000:]
         assert "F1Help" in screen and "F12Info" in screen, screen[-2000:]
         assert "F4Filter" in screen and "F9Actions" in screen, screen[-2000:]
+        assert "1 stuck" in screen, screen[-2000:]
+        assert "Q!" in screen, screen[-2000:]
         # The legend must be legible: reverse video, not black-on-black.
         pos = raw.find("F1Help")
         assert pos >= 0

@@ -14,9 +14,13 @@ use crate::exec::RunnerConfig;
 use crate::model::Job;
 use crate::util::{epoch_now, iso_to};
 
-fn event_enabled(cfg: &RunnerConfig, success: bool) -> bool {
-    let want = if success { "success" } else { "failure" };
-    cfg.notify_on.iter().any(|e| e == want)
+fn event_enabled(cfg: &RunnerConfig, event: &str) -> bool {
+    if event == "dependency" {
+        // A dependency finalization is still a failure; `--notify-on failure`
+        // keeps the historic default working.
+        return cfg.notify_on.iter().any(|e| e == "dependency" || e == "failure");
+    }
+    cfg.notify_on.iter().any(|e| e == event)
 }
 
 fn valid_webhook(url: &str) -> bool {
@@ -32,16 +36,21 @@ fn valid_email(addr: &str) -> bool {
         && addr.len() <= 320
 }
 
-fn payload(job: &Job, success: bool, reason: &str) -> serde_json::Value {
+fn payload(job: &Job, event: &str, reason: &str) -> serde_json::Value {
     let duration = match (job.started_at.as_deref().and_then(iso_to), job.finished_at.as_deref().and_then(iso_to)) {
         (Some(a), Some(b)) => (b - a).max(0),
         _ => 0,
     };
-    let event = if success { "success" } else { "failure" };
+    let verb = match event {
+        "success" => "succeeded",
+        "dependency" => "failed (dependency)",
+        "stuck" => "is stuck",
+        _ => "failed",
+    };
     let text = format!(
         "[jobque] {} {} (job {}, class {}, exit {}, attempt {}){}",
         job.job_name,
-        if success { "succeeded" } else { "failed" },
+        verb,
         job.job_id,
         job.class,
         job.exit_status.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
@@ -102,14 +111,20 @@ fn post_webhook(url: &str, body: &str) -> Result<(), String> {
     }
 }
 
-fn send_email(addr: &str, job: &Job, success: bool, body: &str) -> Result<(), String> {
+fn send_email(addr: &str, job: &Job, event: &str, body: &str) -> Result<(), String> {
     if !valid_email(addr) {
         return Err("invalid notification email address".into());
     }
+    let verb = match event {
+        "success" => "succeeded",
+        "dependency" => "failed (dependency)",
+        "stuck" => "is stuck",
+        _ => "failed",
+    };
     let subject = format!(
         "[jobque] {} {} ({})",
         job.job_name,
-        if success { "succeeded" } else { "failed" },
+        verb,
         job.job_id
     );
     let mut child = Command::new("sendmail")
@@ -144,10 +159,22 @@ pub fn dispatch(
     success: bool,
     reason: &str,
 ) -> Vec<String> {
-    if !event_enabled(cfg, success) {
+    let event = if success { "success" } else { "failure" };
+    dispatch_event(db, cfg, job, event, reason)
+}
+
+/// Dispatch a named event (`success`, `failure`, `dependency`, `stuck`).
+pub fn dispatch_event(
+    db: &Db,
+    cfg: &RunnerConfig,
+    job: &Job,
+    event: &str,
+    reason: &str,
+) -> Vec<String> {
+    if !event_enabled(cfg, event) {
         return Vec::new();
     }
-    let value = payload(job, success, reason);
+    let value = payload(job, event, reason);
     let body = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
     let mut notes = Vec::new();
     if let Some(url) = cfg.notify_webhook.as_deref().filter(|u| !u.is_empty()) {
@@ -158,14 +185,14 @@ pub fn dispatch(
         }
     }
     if let Some(addr) = cfg.notify_email.as_deref().filter(|a| !a.is_empty()) {
-        match send_email(addr, job, success, &body) {
+        match send_email(addr, job, event, &body) {
             Ok(()) => notes.push(format!("email {}: ok", addr)),
             Err(e) => notes.push(format!("email {}: {}", addr, e)),
         }
     }
     if !notes.is_empty() {
         let detail = serde_json::json!({
-            "event": if success { "success" } else { "failure" },
+            "event": event,
             "at": epoch_now(),
             "results": notes,
         });

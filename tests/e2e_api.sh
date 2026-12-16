@@ -60,8 +60,9 @@ HOOK_PID=$!
 "$BIN/jqinit" --db "$DB" >/dev/null
 JOBQUE_RUNNER=local "$BIN/jobqd" --db "$DB" --socket "$SOCK" --allowed-root "$ALLOWED" \
   --catalog-dir "$CAT" --allow-local-runner --poll-interval 0.2 --metrics "$TD/metrics.prom" \
+  --dep-scan-interval 0.2 --dep-grace-seconds 1 \
   --http-listen "127.0.0.1:$PORT" --api-token-file "$TD/tokens.json" --secrets-dir "$TD/secrets" \
-  --notify-webhook "http://127.0.0.1:$HOOK_PORT/hook" --notify-on success,failure \
+  --notify-webhook "http://127.0.0.1:$HOOK_PORT/hook" --notify-on success,failure,dependency,stuck \
   >"$TD/jobqd.log" 2>&1 &
 JQD_PID=$!
 BASE="http://127.0.0.1:$PORT"
@@ -265,6 +266,50 @@ assert all("text" in x and "job_id" in x for x in lines), lines
 ids = {x["job_id"] for x in lines}
 assert sys.argv[2] in ids and sys.argv[3] in ids, ids
 print("notifications ok", sorted(events))
+PY
+
+echo "== dependency notification event =="
+cat > "$TD/dep_parent.yaml" <<'YAML'
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: dep-parent-fail }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/sh", "-c", "exit 1"]
+YAML
+DP=$(("$BIN/jobqtop" --db "$DB" --allowed-root "$ALLOWED" --catalog-dir "$CAT" \
+  submit "$TD/dep_parent.yaml" --def-id dep-parent-fail) | awk '{print $2}')
+wait_state "$DP" A >/dev/null
+cat > "$TD/dep_child.yaml" <<'YAML'
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: dep-child-fail }
+spec:
+  dependsOn: [dep-parent-fail]
+  onDependencyFailure: fail
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+YAML
+DC=$(("$BIN/jobqtop" --db "$DB" --allowed-root "$ALLOWED" --catalog-dir "$CAT" \
+  submit "$TD/dep_child.yaml" --def-id dep-child-fail) | awk '{print $2}')
+wait_state "$DC" A >/dev/null
+python3 - "$DB" "$DC" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+exit_status = con.execute("SELECT exit_status FROM jobs WHERE job_id=?", (sys.argv[2],)).fetchone()[0]
+assert exit_status == 125, exit_status
+PY
+for _ in $(seq 1 100); do
+  grep -q "$DC" "$TD/hooks.ndjson" 2>/dev/null && break
+  sleep 0.1
+done
+python3 - "$TD/hooks.ndjson" "$DC" <<'PY'
+import json, sys
+lines = [json.loads(x) for x in open(sys.argv[1]) if x.strip()]
+events = {(x.get("event"), x.get("job_id")) for x in lines}
+assert ("dependency", sys.argv[2]) in events, events
 PY
 
 echo "== cancel a held job =="

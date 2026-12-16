@@ -3,13 +3,13 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque 使用手引書 |
-| バージョン | 0.16.0（`src/model.rs` の `VERSION` と一致） |
+| バージョン | 0.17.0（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
 | 更新日 | 2026-12-16 |
 | ステータス | 現行（実装済み動作を記載） |
 | 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md`、`docs/イメージ別ジョブガイド.md` |
-| 改訂履歴 | 2026-12-16 0.16.0: §5.3.7 に依存辺の投入時検査、実行時診断、`after` 欠落の自動終局、キャンセルの `A`/130 化、`jobqtop deps` を追記。2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-16 0.17.0: §5.3.7 に循環の fail-all、`dependencyTimeoutSeconds`、`onDependencyFailure` と `after` 連鎖、`array.barrier`、service 親、TUI の `Q!`、通知イベント `dependency`/`stuck` を追記。2026-12-16 0.16.0: §5.3.7 に依存辺の投入時検査、実行時診断、`after` 欠落の自動終局、キャンセルの `A`/130 化、`jobqtop deps` を追記。2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -309,11 +309,11 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 | `--secrets-dir` | なし | `steps[].secrets` が参照する secret ファイルの 0700 ディレクトリ（§5.3.9） |
 | `--notify-webhook` | なし | 終端通知の webhook URL（Slack 互換 JSON、§5.2.2） |
 | `--notify-email` | なし | 終端通知のメール宛先（`sendmail -t`、§5.2.2） |
-| `--notify-on` | `failure` | 通知イベント。`success,failure`（§5.2.2） |
+| `--notify-on` | `failure` | 通知イベント。`success` / `failure` / `dependency` / `stuck` のカンマ区切り（§5.2.2） |
 | `--max-running-per-owner` | 0（無制限） | owner ごとの実行中ジョブ上限（§5.2.3） |
 | `--max-active-per-owner` | 0（無制限） | owner ごとの実行中＋待ちジョブ上限（提出時に検査、§5.2.3） |
 | `--dep-scan-interval` | 5 | 依存辺の診断間隔（秒、0.2〜3600）。§5.3.7 |
-| `--dep-grace-seconds` | 30 | 欠落した `after` 対象を終局するまでの猶予（秒）。§5.3.7 |
+| `--dep-grace-seconds` | 30 | 依存の失敗・循環・欠落を自動終局するまでの猶予（秒）。§5.3.7 |
 | `--no-dep-auto-fail` | 無効 | 依存辺の自動終局を行わず、診断のみにする。§5.3.7 |
 
 表は jobqd の起動オプション。jobqtop が受け付けるのは `--db` / `--socket` /
@@ -433,7 +433,7 @@ print(job["state"], job["exit_status"])
 | --- | --- |
 | `--notify-webhook <URL>` | Slack 互換 JSON を POST する。`http` / `https` のみ |
 | `--notify-email <addr>` | `sendmail -t` で送る。改行を含む宛先は拒否 |
-| `--notify-on <events>` | 通知するイベント。既定は `failure`。成功も送るなら `success,failure` |
+| `--notify-on <events>` | 通知イベント。既定は `failure`。`success` / `failure` / `dependency` / `stuck` のカンマ区切り |
 
 ```sh
 jobqd ... --notify-webhook https://hooks.slack.com/services/... \
@@ -442,6 +442,11 @@ jobqd ... --notify-webhook https://hooks.slack.com/services/... \
 
 - 通知するのは、成功して `A` になったときと、失敗して最終 `A` になったときである。
   再試行中の `E` / `T` では送らない。
+- `dependency` イベントは依存理由で 125 になったとき（`onDependencyFailure: fail`、削除された
+  `after`、fail-all された循環）に送る。`failure` を有効にしていれば `dependency` も含まれる。
+- `stuck` イベントは新しい stuck / 循環をスキャンが検出したときに送る。既定では送らない。
+  有効にするには `--notify-on ...,stuck` と明示する。同じ原因で繰り返し送らない。
+- `event` は `success` / `failure` / `dependency` / `stuck` のいずれかである。
 - webhook の本文は `text` と、`event` / `job_id` / `name` / `owner` / `class` / `state` /
   `exit_status` / `attempt` / `reason` / 時刻 / `duration_seconds` などを含む JSON で、
   Slack の incoming webhook にそのまま送れる。送信には `curl` コマンドを使う。
@@ -823,6 +828,9 @@ docker run --rm -v jobdata:/data -v "$PWD":/backup alpine:latest \
 | --- | --- | --- |
 | `spec.dependsOn` | 定義 ID の配列（最大 64） | その定義の最新ジョブが `A` かつ `exit_status=0` |
 | `spec.after` | ジョブ ID の配列 | 指定ジョブが `A` かつ `exit_status=0` |
+| `spec.dependencyTimeoutSeconds` | 0 または 1..2592000 | 待機がこの秒数を超えたら `A`・124 で終局（0=無制限） |
+| `spec.onDependencyFailure` | `wait` / `fail` | 失敗辺を待つ（既定）か、猶予後に `A`・125 で終局する |
+| `spec.array.barrier` | true / false | true なら `dependsOn` は配列の全要素成功を待つ |
 
 ```yaml
 apiVersion: jobque/v1
@@ -842,10 +850,17 @@ spec:
   `waiting for definition extract: newest job <id> is S` のように理由を表示する。
   循環に含まれる場合は `dependency cycle among: ...` も表示する。
 - `dependsOn` は常に「最新ジョブ」を見る。まだ一度も実行されていない定義は待機し続ける。
-  最新ジョブが失敗している場合も、成功するまで待つ。
+  最新ジョブが失敗している場合も、既定では成功するまで待つ。`onDependencyFailure: fail`
+  を指定すると、猶予後に子を 125 で終局する。
 - 失敗した親は自動再実行されない。親を修正して再実行するか、子をキャンセルする。
+  `after` の連鎖は、依存理由で 125 になったジョブを `after` する子が
+  `onDependencyFailure: fail` のとき、次のスキャンで同じく 125 になる。
 - `after` はジョブ ID を直接指定する。定義を再投入すると ID が変わるため、通常は
   `dependsOn` を使う。
+- `service: true` の親は `R` になった時点で辺を満たす（health check はしない）。
+  `S` は満たさず、終了して非0なら失敗辺になる。
+- `array.barrier: true` の配列を親にすると、最新要素だけでなく全要素の成功を待つ。
+  既定 `false` は最新要素のみで、古い要素の失敗は `array_partial` の警告に留める。
 - 依存は dequeue 時に評価する。条件待ちのジョブは実行スロットを消費しない。
 
 投入時の検査（0.16.0）:
@@ -858,24 +873,30 @@ spec:
 - ある定義を `dependsOn` している定義が存在する場合、その親を `--def-id` なしで投入すると
   拒否する。親のジョブが `definition_id=NULL` になり、子から永久に見えなくなるためである。
 
-実行時の診断と自動対処（0.16.0）:
+実行時の診断と自動対処（0.16.0/0.17.0）:
 
 - jobqd は `--dep-scan-interval`（既定 5 秒）ごとに待機グラフを診断する。
-  `jobqtop deps` は待機中のジョブを理由付きで一覧し、循環を表示する。
+  `jobqtop deps` は待機中のジョブを理由・`ACTION`・`TIMEOUT` 付きで一覧し、循環を表示する。
   監査ログには `dependency_stuck` と `dependency_cycle` が一度だけ記録され、
   metrics には `jobque_dependency_waiting` / `jobque_dependency_stuck{reason=...}` /
   `jobque_dependency_cycles` が出る。
 - `after` の対象ジョブが削除され、永久に満たせなくなった場合は、
   `--dep-grace-seconds`（既定 30 秒）の猶予後に子を `A`・`exit_status=125` で終局し、
   `dependency_failed` を監査・通知する。診断だけ行う場合は `--no-dep-auto-fail` を付ける。
-- 失敗した親、service の親、先行ジョブなしは、親の再実行・再投入で回復できるため、
-  既定では終局しない（監査ログ・metrics・`jobqtop deps` による診断のみ）。循環も 0.16.0
-  では検出・報告のみである。
+- 循環は既定で fail-all。猶予後に SCC 内の全 `Q` ジョブを `A`・125 にする。
+  `--no-dep-auto-fail` で診断のみにできる。
+- `spec.dependencyTimeoutSeconds` を超えた待機は `A`・124。0 は無制限（既定）。
+- `spec.onDependencyFailure: fail` は失敗親（`A` 非0・`E`）や barrier の失敗要素を
+  猶予後に `A`・125 にする。既定 `wait` は診断のみ。削除された `after` は常に 125。
+- `after` の子が 125 になったジョブを `after` し、自身も `onDependencyFailure: fail` なら、
+  連鎖して 125 になる。`wait` の子は Q に留まる。
 - キャンセルは `A`・`exit_status=130`・監査 action `cancel` で終局する。`E` はクラッシュ
   復旧専用で、jobqd の再起動時に `Q` へ戻るため、キャンセルには使わない。0.15 以前の
   `E` + 監査 action `kill` は起動時に `A`・130 へ移行する。
 - `jobqtop` の削除と rerun は、待機中の子が参照している親を保護する。削除は
   `delete blocked: ...`、成功済み親の rerun は `rerun blocked: ...` で拒否される。
+- TUI は依存で止まっているジョブの状態を `Q!` のように `!` 付きで表示し、ヘッダに
+  `N stuck` を出す。`Q!` は実行待ちだが依存が未充足、という意味である。
 
 #### 5.3.8 再試行とステップ再開
 
@@ -1252,7 +1273,7 @@ jobqtop list
 
 | 成果物 | 役割 |
 | --- | --- |
-| `jobque_core` (`src/lib.rs`) | model / util / db / yaml / schedule / submit / sched / exec / catalog / uds / http / notify / metrics / inspect / config / control / policy |
+| `jobque_core` (`src/lib.rs`) | model / docker_run / util / db / yaml / schedule / submit / sched / deps / exec / catalog / uds / http / notify / metrics / inspect / config / control / policy |
 | `jqinit` | DB スキーマと既定 4 クラスの初期化 |
 | `jobqd` | ポーリング、WRR ディスパッチ、ワーカ、定期発効、UDS/HTTP サーバ、通知、メトリクス |
 | `jobqtop` | crossterm 製 TUI と旧 `jobqctl` の全サブコマンド。`c` の制御パネルから同じ操作を実行 |
@@ -1264,7 +1285,7 @@ jobqtop list
 
 | 項目 | 内容 |
 | --- | --- |
-| `jobs` | 42 列。基本列に `output_path` / `error_path` / `join_mode` / `service` / `resume_step` / `deps` / `max_runtime_seconds` を追加 |
+| `jobs` | 46 列。基本列に `output_path` / `error_path` / `join_mode` / `service` / `resume_step` / `deps` / `max_runtime_seconds` / `dependency_timeout_seconds` / `on_dependency_failure` / `array_count` / `array_barrier` を追加 |
 | ビュー | `v_class_utilization` / `v_wait_time` / `v_job_timeline` |
 | 監査 | `audit_log` は既定 90 日、最大 100 万行、参照は `LIMIT 1000` |
 | UDS コマンド | `PING` / `STATUS` / `WAKE` / `KILL` / `PAUSE` / `RESUME` / `PRIO` |
@@ -1331,17 +1352,19 @@ jobqtop list
 jobque/                          Cargo.toml (package: jobque, lib: jobque_core)
 |
 +-- src/
-|   +-- lib.rs                   pub mod: model, util, db, yaml, schedule,
-|   |                                    submit, sched, exec, catalog, uds,
-|   |                                    http, notify, metrics, inspect, config,
+|   +-- lib.rs                   pub mod: model, docker_run, util, db, yaml, schedule,
+|   |                                    submit, sched, deps, exec, catalog, uds,
+|   |                                    metrics, notify, http, inspect, config,
 |   |                                    control, policy
 |   +-- model.rs                 共有型・状態コード・既定パス・バージョン
 |   +-- util.rs                  パス正規化・検証・原子書き込み
+|   +-- docker_run.rs            docker run 行のトークン化・危険フラグ検査
 |   +-- db.rs                    SQLite / トランザクション / 監査 / スキーマ
 |   +-- yaml.rs                  スキーマ検証 / extends ディープマージ
 |   +-- schedule.rs              周期系列 / DST 規則 / 発効
 |   +-- submit.rs                投入・アレイ展開
 |   +-- sched.rs                 WRR / エージング / fill / dequeue / explain
+|   +-- deps.rs                  依存辺の評価 / 待機グラフ診断 / 自動終局
 |   +-- exec.rs                  Docker/local 実行 / lease / retry / 復帰
 |   +-- catalog.rs               定義カタログ同期 / 定期サブミット
 |   +-- uds.rs                   SO_PEERCRED 認証 / 制御コマンド

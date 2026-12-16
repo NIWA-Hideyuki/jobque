@@ -603,7 +603,8 @@ fn parse_array(m: &Mapping) -> Result<ArraySpec, ValidationError> {
         "fail-fast" => ArrayOnFailure::FailFast,
         _ => return Err(err("spec.array.onFailure", "must be continue or fail-fast")),
     };
-    Ok(ArraySpec { count, start, step, max_concurrent, on_failure })
+    let barrier = bool_or(m, "barrier", "spec.array.barrier", false)?;
+    Ok(ArraySpec { count, start, step, max_concurrent, on_failure, barrier })
 }
 
 /// Validate and build a JobSpec from an already parsed YAML value.
@@ -650,6 +651,17 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
         Some(0) | None => None,
         Some(_) => return Err(err("spec.maxRuntimeSeconds", "must be 0 or 1..2592000")),
     };
+    let dependency_timeout_seconds = match opt_i64(s, "dependencyTimeoutSeconds", "spec.dependencyTimeoutSeconds")? {
+        Some(n) if n > 0 && n <= 2_592_000 => Some(n),
+        Some(0) | None => None,
+        Some(_) => return Err(err("spec.dependencyTimeoutSeconds", "must be 0 or 1..2592000")),
+    };
+    let on_dependency_failure = opt_string(s, "onDependencyFailure", "spec.onDependencyFailure")?
+        .unwrap_or_else(|| "wait".to_string())
+        .to_ascii_lowercase();
+    if on_dependency_failure != "wait" && on_dependency_failure != "fail" {
+        return Err(err("spec.onDependencyFailure", "must be wait or fail"));
+    }
     let rerunable = bool_or(s, "rerunable", "spec.rerunable", true)?;
     let hold = bool_or(s, "hold", "spec.hold", false)?;
 
@@ -720,7 +732,7 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
 
     Ok(JobSpec {
         api_version, kind, name, class, priority, execution_time, retry_limit, timeout_seconds,
-        max_runtime_seconds,
+        max_runtime_seconds, dependency_timeout_seconds, on_dependency_failure,
         rerunable, hold, output, error, join, service, extends, depends_on, after, steps, schedule, array,
     })
 }
@@ -1243,6 +1255,48 @@ spec:
             assert_eq!(e.path, "spec.steps[0].run", "reject {flag}");
         }
     }
+
+    #[test]
+    fn dependency_policy_fields_and_array_barrier_parse() {
+        let text = VALID_BASE.replace(
+            "  steps:\n",
+            "  dependencyTimeoutSeconds: 3600\n  onDependencyFailure: fail\n  array:\n    count: 2\n    barrier: true\n  steps:\n",
+        );
+        let spec = parse_definition(&text, None, None).expect("valid dependency policy");
+        assert_eq!(spec.dependency_timeout_seconds, Some(3600));
+        assert_eq!(spec.on_dependency_failure, "fail");
+        assert!(spec.array.as_ref().unwrap().barrier);
+        let default = parse_definition(VALID_BASE, None, None).unwrap();
+        assert_eq!(default.dependency_timeout_seconds, None);
+        assert_eq!(default.on_dependency_failure, "wait");
+        assert!(default.array.is_none());
+
+        let bad = VALID_BASE.replace(
+            "  steps:\n",
+            "  onDependencyFailure: sometimes\n  steps:\n",
+        );
+        assert_eq!(
+            parse_definition(&bad, None, None).unwrap_err().path,
+            "spec.onDependencyFailure"
+        );
+        let bad = VALID_BASE.replace(
+            "  steps:\n",
+            "  dependencyTimeoutSeconds: 2592001\n  steps:\n",
+        );
+        assert_eq!(
+            parse_definition(&bad, None, None).unwrap_err().path,
+            "spec.dependencyTimeoutSeconds"
+        );
+        let bad = VALID_BASE.replace(
+            "  steps:\n",
+            "  array:\n    count: 2\n    barrier: sometimes\n  steps:\n",
+        );
+        assert_eq!(
+            parse_definition(&bad, None, None).unwrap_err().path,
+            "spec.array.barrier"
+        );
+    }
+
 
     #[test]
     fn max_runtime_seconds_parses_and_zero_means_unlimited() {

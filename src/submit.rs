@@ -96,7 +96,14 @@ pub fn submit_spec_as(
 
     let tasks: Vec<(Option<String>, Option<i64>, Option<i64>)> = match &spec.array {
         Some(a) => {
-            let array_id = format!("arr{}{}", epoch_now(), ID_SUFFIX);
+            // A one-second timestamp collided when two arrays were submitted in
+            // the same second; include a nanosecond nonce so array groups stay
+            // distinct.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000_000)
+                .unwrap_or(0);
+            let array_id = format!("arr{}-{}", epoch_now(), nonce);
             (0..a.count).map(|k| {
                 let idx = a.start + k * a.step;
                 (Some(array_id.clone()), Some(idx), Some(a.count))
@@ -185,11 +192,20 @@ pub fn submit_spec_as(
             let name = if let (Some(_), Some(idx)) = (&array_id, array_index) {
                 format!("{}[{}]", spec.name, idx)
             } else { spec.name.clone() };
+            let array_count = spec.array.as_ref().map(|a| a.count);
+            let array_barrier = spec.array.as_ref().map(|a| a.barrier).unwrap_or(false);
+            let on_dependency_failure = if spec.on_dependency_failure.is_empty() {
+                "wait".to_string()
+            } else {
+                spec.on_dependency_failure.clone()
+            };
             let job = Job {
                 job_id: job_id.clone(), seq, job_name: name, owner: owner.clone(), owner_uid,
                 class: spec.class.clone(), priority: spec.priority, state: base_state,
                 execution_time: spec.execution_time.clone(), lease_expires_at: None,
                 timeout_seconds: spec.timeout_seconds, max_runtime_seconds: spec.max_runtime_seconds,
+                dependency_timeout_seconds: spec.dependency_timeout_seconds,
+                on_dependency_failure,
                 suspended_at: None,
                 submitted_at: now.clone(), queued_at: now.clone(), updated_at: now.clone(),
                 started_at: None, finished_at: None, worker_pid: None, container_id: None,
@@ -202,6 +218,7 @@ pub fn submit_spec_as(
                 join_mode: spec.join.clone(), service: spec.service,
                 definition_id: opts.definition_id.map(|s| s.to_string()), trigger: opts.trigger,
                 schedule_run: opts.schedule_run, array_id: array_id.clone(), array_index,
+                array_count, array_barrier,
             };
             Db::insert_job_tx(c, &job)?;
             Db::audit_tx(c, opts.actor, "submit", "jobs", &job_id,

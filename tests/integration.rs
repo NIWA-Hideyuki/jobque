@@ -647,6 +647,151 @@ spec:
 
 
 #[test]
+fn dependency_timeout_scan_finalizes_a_queued_child() {
+    let d = db();
+    let child = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: timeout-child }
+spec:
+  dependsOn: [never-run]
+  dependencyTimeoutSeconds: 1
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let ids = submit::submit_spec(
+        &d,
+        &child,
+        &SubmitOpts { definition_id: Some("timeout-child"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    d.set_fields(&ids[0], &[("queued_at", "2000-01-01T00:00:00Z".into())]).unwrap();
+    let cfg = RunnerConfig::new(&unique_root());
+    deps::scan(&d, &cfg, 0, true).unwrap();
+    let j = d.get_job(&ids[0]).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(124));
+}
+
+#[test]
+fn on_dependency_failure_fail_finalizes_the_child() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: fail-parent }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let child = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: fail-child }
+spec:
+  dependsOn: [fail-parent]
+  onDependencyFailure: fail
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d, &parent,
+        &SubmitOpts { definition_id: Some("fail-parent"), actor: "test", ..Default::default() },
+    ).unwrap();
+    let cids = submit::submit_spec(
+        &d, &child,
+        &SubmitOpts { definition_id: Some("fail-child"), actor: "test", ..Default::default() },
+    ).unwrap();
+    d.set_fields(&pids[0], &[("state", "A".into()), ("exit_status", "1".into())]).unwrap();
+    let cfg = RunnerConfig::new(&unique_root());
+    deps::scan(&d, &cfg, 0, true).unwrap();
+    let j = d.get_job(&cids[0]).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(125));
+}
+
+#[test]
+fn runtime_cycle_scan_fails_every_queued_member() {
+    let d = db();
+    let a = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: cycle-a }
+spec:
+  dependsOn: [cycle-b]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let b = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: cycle-b }
+spec:
+  dependsOn: [cycle-a]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let a_ids = submit::submit_spec(
+        &d, &a,
+        &SubmitOpts { definition_id: Some("cycle-a"), actor: "test", ..Default::default() },
+    ).unwrap();
+    let b_ids = submit::submit_spec(
+        &d, &b,
+        &SubmitOpts { definition_id: Some("cycle-b"), actor: "test", ..Default::default() },
+    ).unwrap();
+    let cfg = RunnerConfig::new(&unique_root());
+    deps::scan(&d, &cfg, 0, true).unwrap();
+    for id in [&a_ids[0], &b_ids[0]] {
+        let j = d.get_job(id).unwrap().unwrap();
+        assert_eq!(j.state, JobState::A, "{id}");
+        assert_eq!(j.exit_status, Some(125), "{id}");
+    }
+}
+
+#[test]
+fn running_service_parent_satisfies_the_edge() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: service-parent }
+spec:
+  service: true
+  steps:
+    - image: alpine
+      command: ["/bin/sleep", "10"]
+"#);
+    let child = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: service-child }
+spec:
+  dependsOn: [service-parent]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d, &parent,
+        &SubmitOpts { definition_id: Some("service-parent"), actor: "test", ..Default::default() },
+    ).unwrap();
+    let cids = submit::submit_spec(
+        &d, &child,
+        &SubmitOpts { definition_id: Some("service-child"), actor: "test", ..Default::default() },
+    ).unwrap();
+    d.set_fields(&pids[0], &[("state", "R".into())]).unwrap();
+    let mut sched_state = Scheduler::default();
+    let picked = sched::dequeue_one(&d, &mut sched_state).unwrap().expect("child dispatches");
+    assert_eq!(picked.job_id, cids[0]);
+}
+
+
+#[test]
 fn per_owner_running_quota_blocks_a_flood() {
     let d = db();
     let s = spec(r#"

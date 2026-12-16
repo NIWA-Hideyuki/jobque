@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub const VERSION: &str = "0.16.0";
+pub const VERSION: &str = "0.17.0";
 pub const ID_SUFFIX: &str = ".jobque.local";
 pub const DEFAULT_DB: &str = "~/.local/state/jobque/jobque.db";
 pub const DEFAULT_SOCK: &str = "~/.local/state/jobque/jobqd.sock";
@@ -227,6 +227,10 @@ pub struct ArraySpec {
     pub step: i64,
     pub max_concurrent: Option<i64>,
     pub on_failure: ArrayOnFailure,
+    /// When true, a `dependsOn` edge to this array waits for every element of
+    /// the newest array submission to archive successfully.  The default
+    /// (false) preserves the historic "newest element only" semantics.
+    pub barrier: bool,
 }
 
 /// Parsed and validated job definition (the `spec` block plus identity).
@@ -244,6 +248,12 @@ pub struct JobSpec {
     /// time spent suspended. `None` means unlimited. Distinct from
     /// `timeout_seconds`, which is measured per step.
     pub max_runtime_seconds: Option<i64>,
+    /// How long a queued job may wait on a dependency before being finalized
+    /// with exit 124. `None`/0 means unlimited.
+    pub dependency_timeout_seconds: Option<i64>,
+    /// `wait` (default) or `fail`: what to do when a dependency edge is
+    /// terminally failed (parent A non-zero, E, barrier failure).
+    pub on_dependency_failure: String,
     pub rerunable: bool,
     pub hold: bool,
     pub output: Option<String>,
@@ -277,6 +287,8 @@ pub struct Job {
     pub lease_expires_at: Option<String>,
     pub timeout_seconds: Option<i64>,
     pub max_runtime_seconds: Option<i64>,
+    pub dependency_timeout_seconds: Option<i64>,
+    pub on_dependency_failure: String,
     pub suspended_at: Option<String>,
     pub submitted_at: String,
     pub queued_at: String,
@@ -309,6 +321,8 @@ pub struct Job {
     pub schedule_run: Option<i64>,
     pub array_id: Option<String>,
     pub array_index: Option<i64>,
+    pub array_count: Option<i64>,
+    pub array_barrier: bool,
 }
 
 #[derive(Clone, Debug)]

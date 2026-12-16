@@ -147,19 +147,122 @@ rows = [r[0] for r in con.execute("SELECT action FROM audit_log WHERE target_id=
 assert "dependency_stuck" in rows and "dependency_failed" in rows, rows
 PY
 
-echo "== runtime wait-for cycle is reported =="
+echo "== runtime wait-for cycle is failed (fail-all) =="
 # Submitted from outside the catalog so the static definition check cannot
-# reject them; the jobs themselves form the cycle.
+# reject them; the jobs themselves form the cycle.  The scan records the
+# cycle, then finalizes every queued member with 125 after the grace period.
 yy "$TD/rcyc_a.yaml" rcyc_a "  dependsOn: [rcyc_b]" "exit 0"
 yy "$TD/rcyc_b.yaml" rcyc_b "  dependsOn: [rcyc_a]" "exit 0"
 RCA=$(top submit "$TD/rcyc_a.yaml" --def-id rcyc_a | awk '{print $2}')
 RCB=$(top submit "$TD/rcyc_b.yaml" --def-id rcyc_b | awk '{print $2}')
-wait_state "$RCA" Q
-wait_state "$RCB" Q
-top deps | grep -q "dependency cycles:"
-top deps | grep -q "$RCA"
-top explain "$RCA" | grep -q "dependency cycle among:"
+wait_state "$RCA" A
+wait_state "$RCB" A
+[ "$(field "$RCA" exit_status)" = "125" ]
+[ "$(field "$RCB" exit_status)" = "125" ]
+python3 - "$DB" "$RCA" "$RCB" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+rows = [r[0] for r in con.execute(
+    "SELECT action FROM audit_log WHERE target_id IN (?,?) ORDER BY id", (sys.argv[2], sys.argv[3]))]
+assert "dependency_failed" in rows, rows
+cycles = con.execute("SELECT COUNT(*) FROM audit_log WHERE action='dependency_cycle'").fetchone()[0]
+assert cycles >= 1, cycles
+PY
 grep -q 'jobque_dependency_cycles' "$TD/m.prom"
-grep -q 'jobque_dependency_waiting' "$TD/m.prom"
+
+echo "== failed parent waits by default and fails with onDependencyFailure=fail =="
+yy "$TD/fail_parent.yaml" fail_parent "" "exit 1"
+FPID=$(top submit "$TD/fail_parent.yaml" --def-id fail_parent | awk '{print $2}')
+wait_state "$FPID" A
+[ "$(field "$FPID" exit_status)" = "1" ]
+
+yy "$TD/fail_wait.yaml" fail_wait "  dependsOn: [fail_parent]" "exit 0"
+FWID=$(top submit "$TD/fail_wait.yaml" --def-id fail_wait | awk '{print $2}')
+sleep 1.5
+[ "$(field "$FWID" state)" = "Q" ]
+
+yy "$TD/fail_child.yaml" fail_child "  dependsOn: [fail_parent]
+  onDependencyFailure: fail" "exit 0"
+FCID=$(top submit "$TD/fail_child.yaml" --def-id fail_child | awk '{print $2}')
+wait_state "$FCID" A
+[ "$(field "$FCID" exit_status)" = "125" ]
+
+echo "== dependency timeout finalizes with 124 =="
+yy "$CAT/timeout_parent.yaml" timeout_parent "" "exit 0"
+yy "$TD/timeout_child.yaml" timeout_child "  dependsOn: [timeout_parent]
+  dependencyTimeoutSeconds: 1" "exit 0"
+TCID=$(top submit "$TD/timeout_child.yaml" --def-id timeout_child | awk '{print $2}')
+wait_state "$TCID" A
+[ "$(field "$TCID" exit_status)" = "124" ]
+python3 - "$DB" "$TCID" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+rows = [r[0] for r in con.execute("SELECT action FROM audit_log WHERE target_id=?", (sys.argv[2],))]
+assert "dependency_timeout" in rows, rows
+assert "dependency_stuck" in rows, rows
+PY
+
+echo "== after chain propagates 125 across onDependencyFailure=fail =="
+yy "$TD/chain_parent.yaml" chain_parent "" "exit 1"
+CPID=$(top submit "$TD/chain_parent.yaml" --def-id chain_parent | awk '{print $2}')
+wait_state "$CPID" A
+yy "$TD/chain_child.yaml" chain_child "  after: [\"$CPID\"]
+  onDependencyFailure: fail" "exit 0"
+CCID=$(top submit "$TD/chain_child.yaml" --def-id chain_child --allow-dead-deps | awk '{print $2}')
+yy "$TD/chain_grand.yaml" chain_grand "  after: [\"$CCID\"]
+  onDependencyFailure: fail" "exit 0"
+CGID=$(top submit "$TD/chain_grand.yaml" --def-id chain_grand --allow-dead-deps | awk '{print $2}')
+wait_state "$CCID" A
+wait_state "$CGID" A
+[ "$(field "$CCID" exit_status)" = "125" ]
+[ "$(field "$CGID" exit_status)" = "125" ]
+
+echo "== array latest semantics warns but does not block by default =="
+yy "$TD/array_latest.yaml" array_latest "  array:
+    count: 2" "exit 0"
+ALID=$(top submit "$TD/array_latest.yaml" --def-id array_latest | awk '{print $2}' | tr -d ',')
+wait_state "$ALID" A
+AL_ARRAY=$(field "$ALID" array_id)
+python3 - "$DB" "$AL_ARRAY" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("UPDATE jobs SET state='A',exit_status=1 WHERE array_id=? AND array_index=1", (sys.argv[2],))
+con.commit()
+PY
+yy "$TD/array_latest_child.yaml" array_latest_child "  dependsOn: [array_latest]" "exit 0"
+ALCID=$(top submit "$TD/array_latest_child.yaml" --def-id array_latest_child | awk '{print $2}')
+wait_state "$ALCID" A
+[ "$(field "$ALCID" exit_status)" = "0" ]
+top explain "$ALCID" | grep -q "array"
+
+echo "== array barrier blocks on a failed element =="
+yy "$TD/array_barrier.yaml" array_barrier "  array:
+    count: 2
+    barrier: true" 'if [ $JOBQUE_ARRAY_INDEX -eq 1 ]; then exit 1; else exit 0; fi'
+ABID=$(top submit "$TD/array_barrier.yaml" --def-id array_barrier | awk '{print $2}' | tr -d ',')
+wait_state "$ABID" A
+AB_ARRAY=$(field "$ABID" array_id)
+yy "$TD/array_barrier_child.yaml" array_barrier_child "  dependsOn: [array_barrier]
+  onDependencyFailure: fail" "exit 0"
+ABCID=$(top submit "$TD/array_barrier_child.yaml" --def-id array_barrier_child | awk '{print $2}')
+wait_state "$ABCID" A
+[ "$(field "$ABCID" exit_status)" = "125" ]
+python3 - "$DB" "$AB_ARRAY" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+rows = list(con.execute("SELECT state,exit_status FROM jobs WHERE array_id=? ORDER BY array_index", (sys.argv[2],)))
+assert rows == [("A", 1), ("A", 0)], rows
+PY
+
+echo "== a running service parent satisfies the edge =="
+yy "$TD/service_parent.yaml" service_parent "  service: true" "sleep 20"
+SPID=$(top submit "$TD/service_parent.yaml" --def-id service_parent | awk '{print $2}')
+wait_state "$SPID" R
+yy "$TD/service_child.yaml" service_child "  dependsOn: [service_parent]" "exit 0"
+SCID=$(top submit "$TD/service_child.yaml" --def-id service_child | awk '{print $2}')
+wait_state "$SCID" A
+[ "$(field "$SCID" exit_status)" = "0" ]
+uds "KILL $SPID" >/dev/null
+wait_state "$SPID" A
 
 echo "E2E DEPS OK"

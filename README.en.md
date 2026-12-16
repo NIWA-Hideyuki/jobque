@@ -96,7 +96,7 @@ production use on Windows/macOS hosts, or SQLite on a network filesystem.
 - **Static distribution** — musl release tarballs, a Dockerfile and a GitHub
   Actions release workflow.
 
-## Dependency safety in 0.16
+## Dependency safety in 0.16/0.17
 
 - `after` must name an existing job. A failed/cancelled parent is rejected
   unless `--allow-dead-deps` is passed. Definition-level `dependsOn` cycles,
@@ -108,9 +108,18 @@ production use on Windows/macOS hosts, or SQLite on a network filesystem.
   are `jobque_dependency_*`.
 - An `after` target that disappeared is finalized as `A`/125 after
   `--dep-grace-seconds` (`--no-dep-auto-fail` keeps it diagnostic-only).
-- Cancellation is now `A`/130 with audit action `cancel`; `E` is reserved for
+- 0.17 fail-all: cycles finalize every queued SCC member as `A`/125 after the
+  grace period. `spec.dependencyTimeoutSeconds` finalizes as `A`/124.
+  `spec.onDependencyFailure: fail` turns failed parents and barrier failures
+  into `A`/125 and propagates through `after`; the default `wait` only
+  diagnoses.
+- 0.17 barriers and services: `spec.array.barrier: true` waits for every array
+  element. A `service: true` parent satisfies the edge while `R`. The TUI
+  shows `Q!` / `N stuck`, and notifications support `dependency` / `stuck`.
+- Cancellation is `A`/130 with audit action `cancel`; `E` is reserved for
   crash recovery and is requeued on restart.
-- Regression: `tests/e2e_deps.sh`.
+- Regression: `tests/e2e_deps.sh`, plus `tests/tui_pty.py` for stuck rendering
+  and `tests/e2e_api.sh` for dependency notifications.
 
 ## Usage
 

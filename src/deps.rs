@@ -1,5 +1,6 @@
-//! Dependency edges: evaluation, wait-for graph diagnosis and the Phase 1
-//! hard-dead finalizer.
+//! Dependency edges: evaluation, wait-for graph diagnosis, and the
+//! Phase 1-3 policy finalizer (hard-dead `after`, fail-all cycles, timeouts,
+//! `onDependencyFailure`, array barriers and chain propagation).
 //!
 //! The scheduler still decides dispatch in `sched::dequeue_one`; this module
 //! is the single source of truth for what a dependency edge means.  It also
@@ -13,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::db::{Db, Result};
 use crate::exec::RunnerConfig;
 use crate::model::*;
-use crate::util::{epoch_now, iso_now};
+use crate::util::{epoch_now, iso_now, iso_to};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeState {
@@ -68,6 +69,9 @@ pub struct WaitingJob {
     pub job_id: String,
     pub state: String,
     pub definition_id: Option<String>,
+    pub queued_at: String,
+    pub dependency_timeout_seconds: Option<i64>,
+    pub on_dependency_failure: String,
     pub reasons: Vec<String>,
     pub edges: Vec<EdgeEval>,
 }
@@ -92,6 +96,9 @@ struct ActiveJob {
     job_id: String,
     state: String,
     definition_id: Option<String>,
+    queued_at: String,
+    dependency_timeout_seconds: Option<i64>,
+    on_dependency_failure: String,
     deps: Vec<Dep>,
 }
 
@@ -105,17 +112,23 @@ fn state_exit(state: &str, exit: Option<i64>) -> String {
 fn active_jobs(c: &Connection) -> Result<Vec<ActiveJob>> {
     let mut st = c
         .prepare(
-            "SELECT job_id,state,definition_id,deps FROM jobs \
+            "SELECT job_id,state,definition_id,queued_at,dependency_timeout_seconds,\
+             on_dependency_failure,deps FROM jobs \
              WHERE state IN ('Q','W','T','H') AND deps<>'[]' ORDER BY seq",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
         .query_map([], |r| {
-            let deps: String = r.get(3)?;
+            let deps: String = r.get(6)?;
             Ok(ActiveJob {
                 job_id: r.get(0)?,
                 state: r.get(1)?,
                 definition_id: r.get(2)?,
+                queued_at: r.get(3)?,
+                dependency_timeout_seconds: r.get(4)?,
+                on_dependency_failure: r
+                    .get::<_, Option<String>>(5)?
+                    .unwrap_or_else(|| "wait".into()),
                 deps: serde_json::from_str(&deps).unwrap_or_default(),
             })
         })
@@ -129,11 +142,11 @@ fn active_jobs(c: &Connection) -> Result<Vec<ActiveJob>> {
 pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<EdgeEval> {
     match dep {
         Dep::Job(id) => {
-            let row: Option<(String, Option<i64>)> = c
+            let row: Option<(String, Option<i64>, i64)> = c
                 .query_row(
-                    "SELECT state,exit_status FROM jobs WHERE job_id=?",
+                    "SELECT state,exit_status,service FROM jobs WHERE job_id=?",
                     params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
@@ -145,8 +158,20 @@ pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<Edge
                     state: EdgeState::Missing,
                     detail: format!("waiting for job {}: not found", id),
                 }),
-                Some((state, exit)) => {
+                Some((state, exit, service)) => {
                     let satisfied = state == "A" && exit == Some(0);
+                    if !satisfied && state == "R" && service != 0 {
+                        return Ok(EdgeEval {
+                            kind: "job",
+                            value: id.clone(),
+                            target: Some(id.clone()),
+                            state: EdgeState::Satisfied,
+                            detail: format!(
+                                "job {} is a running service (start counts as ready; no health check)",
+                                id
+                            ),
+                        });
+                    }
                     let edge_state = if satisfied {
                         EdgeState::Satisfied
                     } else if state == "A" || state == "E" {
@@ -170,16 +195,16 @@ pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<Edge
             }
         }
         Dep::Def(def) => {
-            let row: Option<(String, String, Option<i64>, i64, Option<String>)> = c
+            let row: Option<(String, String, Option<i64>, i64, Option<String>, i64, Option<i64>)> = c
                 .query_row(
-                    "SELECT job_id,state,exit_status,service,array_id FROM jobs \
+                    "SELECT job_id,state,exit_status,service,array_id,array_barrier,array_count FROM jobs \
                      WHERE definition_id=? AND job_id<>? ORDER BY seq DESC LIMIT 1",
                     params![def, job_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let Some((id, state, exit, service, array_id)) = row else {
+            let Some((id, state, exit, service, array_id, array_barrier, array_count)) = row else {
                 return Ok(EdgeEval {
                     kind: "definition",
                     value: def.clone(),
@@ -196,6 +221,88 @@ pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<Edge
             );
             if state == "A" && exit == Some(0) {
                 if let Some(aid) = array_id.as_deref().filter(|s| !s.is_empty()) {
+                    if array_barrier != 0 {
+                        let expected = array_count.unwrap_or(1).max(1);
+                        let rows: Vec<(String, String, Option<i64>)> = {
+                            let mut st = c
+                                .prepare(
+                                    "SELECT job_id,state,exit_status FROM jobs \
+                                     WHERE array_id=? ORDER BY seq",
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let rows = st
+                                .query_map(params![aid], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                })
+                                .map_err(|e| e.to_string())?;
+                            rows.collect::<std::result::Result<Vec<_>, _>>()
+                                .map_err(|e| e.to_string())?
+                        };
+                        let bad: Vec<String> = rows
+                            .iter()
+                            .filter(|(_, s, e)| s == "A" && *e != Some(0) || s == "E")
+                            .map(|(bid, s, e)| format!("{}({})", bid, state_exit(s, *e)))
+                            .collect();
+                        if !bad.is_empty() {
+                            return Ok(EdgeEval {
+                                kind: "definition",
+                                value: def.clone(),
+                                target: Some(id.clone()),
+                                state: EdgeState::Failed,
+                                detail: format!(
+                                    "array barrier: definition {} array {} has failed element(s): {}",
+                                    def,
+                                    aid,
+                                    bad.join(", ")
+                                ),
+                            });
+                        }
+                        if (rows.len() as i64) < expected {
+                            return Ok(EdgeEval {
+                                kind: "definition",
+                                value: def.clone(),
+                                target: Some(id.clone()),
+                                state: EdgeState::Failed,
+                                detail: format!(
+                                    "array barrier: definition {} array {} has {}/{} element(s); missing elements cannot satisfy the barrier",
+                                    def,
+                                    aid,
+                                    rows.len(),
+                                    expected
+                                ),
+                            });
+                        }
+                        let unfinished: Vec<String> = rows
+                            .iter()
+                            .filter(|(_, s, e)| !(s == "A" && *e == Some(0)))
+                            .map(|(bid, s, e)| format!("{}({})", bid, state_exit(s, *e)))
+                            .take(5)
+                            .collect();
+                        if !unfinished.is_empty() {
+                            return Ok(EdgeEval {
+                                kind: "definition",
+                                value: def.clone(),
+                                target: Some(id.clone()),
+                                state: EdgeState::Waiting,
+                                detail: format!(
+                                    "array barrier: definition {} array {} waiting for element(s): {}",
+                                    def,
+                                    aid,
+                                    unfinished.join(", ")
+                                ),
+                            });
+                        }
+                        return Ok(EdgeEval {
+                            kind: "definition",
+                            value: def.clone(),
+                            target: Some(id.clone()),
+                            state: EdgeState::Satisfied,
+                            detail: format!(
+                                "array barrier: all {} element(s) of definition {} array {} succeeded",
+                                expected, def, aid
+                            ),
+                        });
+                    }
                     let bad: Vec<(String, String, Option<i64>)> = {
                         let mut st = c
                             .prepare(
@@ -245,13 +352,16 @@ pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<Edge
                     ),
                 });
             }
-            if (state == "R" || state == "S") && service != 0 {
+            if state == "R" && service != 0 {
                 return Ok(EdgeEval {
                     kind: "definition",
                     value: def.clone(),
                     target: Some(id.clone()),
-                    state: EdgeState::Service,
-                    detail: format!("{} (service job never archives successfully)", base),
+                    state: EdgeState::Satisfied,
+                    detail: format!(
+                        "definition {}: service job {} is running (start counts as ready; no health check)",
+                        def, id
+                    ),
                 });
             }
             let edge_state = if state == "A" || state == "E" {
@@ -433,6 +543,9 @@ pub fn diagnose_conn(c: &Connection) -> Result<Diagnosis> {
             job_id: j.job_id.clone(),
             state: j.state.clone(),
             definition_id: j.definition_id.clone(),
+            queued_at: j.queued_at.clone(),
+            dependency_timeout_seconds: j.dependency_timeout_seconds,
+            on_dependency_failure: j.on_dependency_failure.clone(),
             reasons,
             edges,
         });
@@ -488,6 +601,7 @@ pub fn finalize_dependency(
     cfg: &RunnerConfig,
     job: &Job,
     exit_status: i64,
+    action: &str,
     reason: &str,
     detail: &str,
 ) -> Result<bool> {
@@ -502,7 +616,7 @@ pub fn finalize_dependency(
             )
             .map_err(|e| e.to_string())?;
         if n == 1 {
-            Db::audit_tx(c, "deps", "dependency_failed", "jobs", &job.job_id, detail)?;
+            Db::audit_tx(c, "deps", action, "jobs", &job.job_id, detail)?;
         }
         Ok(n)
     })?;
@@ -512,7 +626,13 @@ pub fn finalize_dependency(
         terminal.state = JobState::A;
         terminal.exit_status = Some(exit_status);
         terminal.finished_at = Some(now);
-        let _ = crate::notify::dispatch(db, cfg, &terminal, false, reason);
+        let _ = crate::notify::dispatch_event(
+            db,
+            cfg,
+            &terminal,
+            "dependency",
+            reason,
+        );
     }
     Ok(changed == 1)
 }
@@ -533,6 +653,40 @@ pub fn scan(
     let mut finalized = 0i64;
 
     for waiting in &diag.waiting {
+        let blocking: Vec<&EdgeEval> = waiting
+            .edges
+            .iter()
+            .filter(|e| e.state.is_blocking())
+            .collect();
+        if auto_fail && waiting.state == "Q" && !blocking.is_empty() {
+            if let Some(limit) = waiting.dependency_timeout_seconds.filter(|t| *t > 0) {
+                let started = iso_to(&waiting.queued_at).unwrap_or(now);
+                if now.saturating_sub(started) >= limit {
+                    if let Some(job) = db.get_job(&waiting.job_id)? {
+                        if job.state == JobState::Q {
+                            let detail = serde_json::json!({
+                                "reason": "dependency timeout",
+                                "limit_seconds": limit,
+                            })
+                            .to_string();
+                            if finalize_dependency(
+                                db,
+                                cfg,
+                                &job,
+                                124,
+                                "dependency_timeout",
+                                &format!("dependency wait exceeded {}s", limit),
+                                &detail,
+                            )? {
+                                finalized += 1;
+                                stuck_jobs.remove(&waiting.job_id);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for edge in &waiting.edges {
             let tracked = matches!(
                 edge.state,
@@ -547,7 +701,9 @@ pub fn scan(
             }
             let key = format!("dep.issue.{}.{}.{}", waiting.job_id, edge.kind, edge.value);
             keep.insert(key.clone());
-            stuck_jobs.insert(waiting.job_id.clone());
+            if edge.state.is_blocking() {
+                stuck_jobs.insert(waiting.job_id.clone());
+            }
             let target = edge.target.clone().unwrap_or_default();
             let mut first_seen = now;
             let mut fresh = true;
@@ -569,16 +725,36 @@ pub fn scan(
                 })
                 .to_string();
                 db.audit("deps", "dependency_stuck", "jobs", &waiting.job_id, &detail)?;
+                if edge.state.is_blocking() {
+                    if let Some(job) = db.get_job(&waiting.job_id)? {
+                        let _ = crate::notify::dispatch_event(
+                            db,
+                            cfg,
+                            &job,
+                            "stuck",
+                            &edge.detail,
+                        );
+                    }
+                }
             }
+            let should_fail = match edge.state {
+                EdgeState::Missing => true,
+                EdgeState::Failed => waiting.on_dependency_failure == "fail",
+                _ => false,
+            };
             if auto_fail
-                && edge.state == EdgeState::Missing
+                && should_fail
                 && waiting.state == "Q"
                 && now.saturating_sub(first_seen) >= grace_seconds.max(0)
             {
                 if let Some(job) = db.get_job(&waiting.job_id)? {
                     if job.state == JobState::Q {
                         let detail = serde_json::json!({
-                            "reason": "dependency job missing",
+                            "reason": if edge.state == EdgeState::Missing {
+                                "dependency job missing"
+                            } else {
+                                "dependency failed"
+                            },
                             "dependency": edge.value,
                         })
                         .to_string();
@@ -587,12 +763,14 @@ pub fn scan(
                             cfg,
                             &job,
                             125,
-                            &format!("dependency {} is missing", edge.value),
+                            "dependency_failed",
+                            &format!("dependency {} is {}", edge.value, edge.state.cause()),
                             &detail,
                         )? {
                             finalized += 1;
                             keep.remove(&key);
                             stuck_jobs.remove(&waiting.job_id);
+                            break;
                         }
                     }
                 }
@@ -608,14 +786,53 @@ pub fn scan(
         for id in cycle {
             stuck_jobs.insert(id.clone());
         }
+        let first_seen = db
+            .meta_get(&key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(now);
         if db.meta_get(&key).is_none() {
             db.meta_set(&key, &now.to_string())?;
             let detail = serde_json::json!({ "members": cycle }).to_string();
             let target = cycle.first().cloned().unwrap_or_default();
             db.audit("deps", "dependency_cycle", "jobs", &target, &detail)?;
+            if let Some(job) = db.get_job(&target)? {
+                let _ = crate::notify::dispatch_event(
+                    db,
+                    cfg,
+                    &job,
+                    "stuck",
+                    &format!("dependency cycle among: {}", cycle.join(", ")),
+                );
+            }
+        }
+        if auto_fail && now.saturating_sub(first_seen) >= grace_seconds.max(0) {
+            for id in cycle {
+                if let Some(job) = db.get_job(id)? {
+                    if job.state == JobState::Q {
+                        let detail = serde_json::json!({
+                            "reason": "dependency cycle",
+                            "members": cycle,
+                        })
+                        .to_string();
+                        if finalize_dependency(
+                            db,
+                            cfg,
+                            &job,
+                            125,
+                            "dependency_failed",
+                            "dependency cycle",
+                            &detail,
+                        )? {
+                            finalized += 1;
+                            stuck_jobs.remove(id);
+                        }
+                    }
+                }
+            }
         }
     }
 
+    let diag = if finalized > 0 { diagnose(db)? } else { diag };
     prune_meta(db, &keep)?;
 
     let waiting = diag
@@ -652,7 +869,7 @@ pub fn metrics_text(db: &Db) -> String {
         "jobque_dependency_waiting {}\n",
         get("dep_scan_waiting")
     ));
-    out.push_str("# HELP jobque_dependency_stuck Jobs with an unsatisfiable or warning dependency.\n");
+    out.push_str("# HELP jobque_dependency_stuck Jobs blocked by a dependency.\n");
     out.push_str("# TYPE jobque_dependency_stuck gauge\n");
     for reason in [
         "missing",

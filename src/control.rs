@@ -151,13 +151,18 @@ pub fn deps_list(db: &Db) -> Result<Vec<String>, String> {
         return Ok(out);
     }
     if !diag.waiting.is_empty() {
-        out.push(format!("{:<18} {:<3} {:<18} {}", "JOB", "ST", "DEFINITION", "REASON"));
+        out.push(format!(
+            "{:<18} {:<3} {:<18} {:<6} {:>7} {}",
+            "JOB", "ST", "DEFINITION", "ACTION", "TIMEOUT", "REASON"
+        ));
         for w in &diag.waiting {
             out.push(format!(
-                "{:<18} {:<3} {:<18} {}",
+                "{:<18} {:<3} {:<18} {:<6} {:>7} {}",
                 w.job_id,
                 w.state,
                 w.definition_id.as_deref().unwrap_or("-"),
+                w.on_dependency_failure,
+                w.dependency_timeout_seconds.unwrap_or(0),
                 w.reasons.join("; ")
             ));
         }

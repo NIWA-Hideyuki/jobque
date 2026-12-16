@@ -108,6 +108,7 @@ struct App {
     jobs: Vec<Job>,
     queues: Vec<Queue>,
     defs: Vec<JobDefinition>,
+    stuck: HashSet<String>,
     class_idx: usize,
     view_mode: ViewMode,
     cursor: usize,
@@ -150,7 +151,7 @@ struct App {
 
 impl App {
     fn new(db: Db, args: TopArgs, policy: Arc<SecurityPolicy>) -> Self {
-        Self { db, args, policy, jobs: vec![], queues: vec![], defs: vec![], class_idx: 0,
+        Self { db, args, policy, jobs: vec![], queues: vec![], defs: vec![], stuck: HashSet::new(), class_idx: 0,
             view_mode: ViewMode::All, cursor: 0, top: 0, list_y: 0, list_rows: 0,
             tags: HashSet::new(), anchor: None, filter: String::new(), search: String::new(),
             sort: SortCol::Id, reverse: false, screen: Screen::Main, detail_job: None, detail_pane: 0,
@@ -184,6 +185,22 @@ impl App {
         self.jobs = self.db.list_jobs(None, None)?.into_iter().take(MAX_TUI_JOBS).collect();
         self.queues = self.db.list_queues()?.into_iter().take(MAX_TUI_CLASSES).collect();
         self.defs = self.db.list_definitions()?.into_iter().take(MAX_TUI_DEFS).collect();
+        // Dependency-stuck marker: refresh from the same diagnosis the daemon
+        // uses, so a `Q!` row means a blocked edge or a wait-for cycle.
+        let mut stuck = HashSet::new();
+        if let Ok(d) = deps::diagnose(&self.db) {
+            for w in &d.waiting {
+                if w.edges.iter().any(|e| e.state.is_blocking()) {
+                    stuck.insert(w.job_id.clone());
+                }
+            }
+            for c in &d.cycles {
+                for id in c {
+                    stuck.insert(id.clone());
+                }
+            }
+        }
+        self.stuck = stuck;
         self.clamp_def_cursor();
         if self.class_idx >= self.queues.len() + 1 { self.class_idx = 0; }
         if self.setup_cursor >= self.queues.len() {
@@ -340,6 +357,7 @@ impl App {
         let retry = self.jobs.iter().filter(|j| j.state == JobState::T).count();
         let held = self.jobs.iter().filter(|j| j.state == JobState::H).count();
         let err = self.jobs.iter().filter(|j| j.state == JobState::E).count();
+        let stuck = self.stuck.len();
         let ncpu = std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1).max(1);
         let load = running as f32 / ncpu as f32;
         // L4: a daemon that stopped publishing a fresh heartbeat is "stale".
@@ -351,8 +369,8 @@ impl App {
             (None, _) => "offline".into(),
         };
         let l0 = format!(
-            "jobque {} up {} {} workers load {:.2} jobs {} total, {} run, {} fail, {} retry, {} held, {} err daemon {}",
-            VERSION, uptime, running, load, self.jobs.len(), running, fail, retry, held, err, daemon);
+            "jobque {} up {} {} workers load {:.2} jobs {} total, {} run, {} fail, {} retry, {} held, {} err, {} stuck daemon {}",
+            VERSION, uptime, running, load, self.jobs.len(), running, fail, retry, held, err, stuck, daemon);
         let _ = self.text(out, 0, &l0, Color::White, true);
 
         // M23: CPU/MEM bars come from the resources of running jobs.
@@ -423,15 +441,20 @@ impl App {
         for (row, &idx) in view.iter().skip(self.top).take(maxrows).enumerate() {
             let j = &self.jobs[idx];
             let marker = if self.tags.contains(&j.job_id) { '*' } else if row + self.top == self.cursor { '>' } else { ' ' };
+            let st = if self.stuck.contains(&j.job_id) {
+                format!("{}!", j.state.code())
+            } else {
+                j.state.code().to_string()
+            };
             let time = j.started_at.as_deref().and_then(iso_to).map(|t| (epoch_now() - t).max(0))
                 .map(|s| format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60))
                 .unwrap_or_else(|| "--:--:--".into());
             let line = if narrow {
                 format!("{:<1} {:<7} {:<10.10} {:<7.7} {:<3} {:<4} {:<4} {:<6}",
-                    marker, j.seq, j.job_name, j.class, j.state.code(), j.priority, j.resources_cpu, j.state.name())
+                    marker, j.seq, j.job_name, j.class, st, j.priority, j.resources_cpu, j.state.name())
             } else {
                 format!("{:<1} {:<7} {:<22.22} {:<10.10} {:<3} {:<4} {:>2}/{} {:<4} {:<9} {:<8.8} {:<6}",
-                    marker, j.seq, j.job_name, j.class, j.state.code(), j.priority, j.attempt - 1, j.retry_limit,
+                    marker, j.seq, j.job_name, j.class, st, j.priority, j.attempt - 1, j.retry_limit,
                     j.resources_cpu, time, j.owner, j.state.name())
             };
             let (color, bold) = state_style(j.state, self.args.no_color);

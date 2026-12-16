@@ -48,8 +48,11 @@ fn main() {
         .filter(|s| !s.is_empty())
         .collect();
     for ev in &notify_on {
-        if ev != "success" && ev != "failure" {
-            die(&format!("--notify-on must be success,failure (got {})", ev));
+        if !matches!(ev.as_str(), "success" | "failure" | "dependency" | "stuck") {
+            die(&format!(
+                "--notify-on must be success,failure,dependency,stuck (got {})",
+                ev
+            ));
         }
     }
     let cfg = Arc::new(RunnerConfig {

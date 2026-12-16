@@ -2,7 +2,7 @@
 
 対象: `/home/ユーザ/hermes-project/jobque/jobque`
 実施日: 2026-11-29
-最終更新: 2026-12-16（0.16.0: 依存辺の静的検査、kill の A/130 化、依存診断）
+最終更新: 2026-12-16（0.17.0: 循環 fail-all、依存タイムアウト、失敗ポリシー、array barrier、service 親、通知イベント）
 
 ## 脅威モデル
 
@@ -95,7 +95,7 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 - 0.0.0.0 公開の既定拒否と `--allow-public-ports` による許可
 - 実サービスコンテナへの HTTP 200 到達と UDS KILL 後のクリーンアップ
 
-その他の検証: `cargo test` 102 件（lib 72 + jobqtop 4 + integration 26）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_deps.sh`, `e2e_docker.sh`,
+その他の検証: `cargo test` 107 件（lib 73 + jobqtop 4 + integration 30）、`tests/e2e.sh`, `e2e_control.sh`, `e2e_deps.sh`, `e2e_docker.sh`,
 `e2e_user_images.sh`, `e2e_conformance.sh`, `security_e2e.sh`, `e2e_service.sh`, `e2e_api.sh`, `tui_pty.py`, `tui_header_pty.py`, `tui_conformance_pty.py`,
 `tui_defs_pty.py` すべて通過。
 ステージング install で実 DB は不変。
