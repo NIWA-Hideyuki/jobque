@@ -45,6 +45,7 @@ test:
 	bash tests/e2e.sh
 	bash tests/security_e2e.sh
 	bash tests/e2e_control.sh
+	bash tests/e2e_deps.sh
 	python3 tests/tui_pty.py
 	python3 tests/tui_header_pty.py
 	python3 tests/tui_conformance_pty.py

@@ -464,6 +464,7 @@ fn route(ctx: &Arc<HttpCtx>, req: &Request) -> Response {
             schedule_run: None,
             actor: &actor,
             sched_overlap_hold: false,
+            allow_dead_deps: false,
         };
         match submit::submit_spec_as(&ctx.db, &spec, &opts, &principal.name, 0) {
             Ok(ids) => {
@@ -498,7 +499,7 @@ fn route(ctx: &Arc<HttpCtx>, req: &Request) -> Response {
                 match exec::kill_job(&ctx.db, &ctx.cfg, id, &format!("api:{}", principal.name)) {
                     Ok(()) => {
                         ctx.wake.store(true, Ordering::SeqCst);
-                        Response::json(200, serde_json::json!({"job_id": id, "state": "E"}))
+                        Response::json(200, serde_json::json!({"job_id": id, "state": "A", "exit_status": 130}))
                     }
                     Err(e) => Response::error(409, e),
                 }

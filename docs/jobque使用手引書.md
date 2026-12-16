@@ -3,13 +3,13 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque 使用手引書 |
-| バージョン | 0.15.0（`src/model.rs` の `VERSION` と一致） |
+| バージョン | 0.16.0（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
-| 更新日 | 2026-12-15 |
+| 更新日 | 2026-12-16 |
 | ステータス | 現行（実装済み動作を記載） |
 | 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md`、`docs/イメージ別ジョブガイド.md` |
-| 改訂履歴 | 2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-16 0.16.0: §5.3.7 に依存辺の投入時検査、実行時診断、`after` 欠落の自動終局、キャンセルの `A`/130 化、`jobqtop deps` を追記。2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -312,6 +312,9 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 | `--notify-on` | `failure` | 通知イベント。`success,failure`（§5.2.2） |
 | `--max-running-per-owner` | 0（無制限） | owner ごとの実行中ジョブ上限（§5.2.3） |
 | `--max-active-per-owner` | 0（無制限） | owner ごとの実行中＋待ちジョブ上限（提出時に検査、§5.2.3） |
+| `--dep-scan-interval` | 5 | 依存辺の診断間隔（秒、0.2〜3600）。§5.3.7 |
+| `--dep-grace-seconds` | 30 | 欠落した `after` 対象を終局するまでの猶予（秒）。§5.3.7 |
+| `--no-dep-auto-fail` | 無効 | 依存辺の自動終局を行わず、診断のみにする。§5.3.7 |
 
 表は jobqd の起動オプション。jobqtop が受け付けるのは `--db` / `--socket` /
 `--catalog-dir` / `--allowed-root` / `--allowed-image` / `--image-allowlist` /
@@ -837,12 +840,42 @@ spec:
 - 条件を満たすまでジョブは `Q` に留まる。`jobqtop explain <id>` は
   `waiting for definition extract: no prior job` や
   `waiting for definition extract: newest job <id> is S` のように理由を表示する。
+  循環に含まれる場合は `dependency cycle among: ...` も表示する。
 - `dependsOn` は常に「最新ジョブ」を見る。まだ一度も実行されていない定義は待機し続ける。
   最新ジョブが失敗している場合も、成功するまで待つ。
 - 失敗した親は自動再実行されない。親を修正して再実行するか、子をキャンセルする。
 - `after` はジョブ ID を直接指定する。定義を再投入すると ID が変わるため、通常は
   `dependsOn` を使う。
 - 依存は dequeue 時に評価する。条件待ちのジョブは実行スロットを消費しない。
+
+投入時の検査（0.16.0）:
+
+- `after` の ID は実在するジョブでなければならない。未来の ID や削除済みの ID は拒否する。
+  親が `A` で `exit_status!=0`、または `E` の場合は拒否する。意図的に待つ場合は
+  `jobqtop submit --allow-dead-deps` を使う。
+- 定義グラフの `dependsOn` が循環する場合は拒否する。自己依存は「前回実行の直列化」として
+  許すが、同一定義の先行ジョブがない初回と、`array` の自己依存は拒否する。
+- ある定義を `dependsOn` している定義が存在する場合、その親を `--def-id` なしで投入すると
+  拒否する。親のジョブが `definition_id=NULL` になり、子から永久に見えなくなるためである。
+
+実行時の診断と自動対処（0.16.0）:
+
+- jobqd は `--dep-scan-interval`（既定 5 秒）ごとに待機グラフを診断する。
+  `jobqtop deps` は待機中のジョブを理由付きで一覧し、循環を表示する。
+  監査ログには `dependency_stuck` と `dependency_cycle` が一度だけ記録され、
+  metrics には `jobque_dependency_waiting` / `jobque_dependency_stuck{reason=...}` /
+  `jobque_dependency_cycles` が出る。
+- `after` の対象ジョブが削除され、永久に満たせなくなった場合は、
+  `--dep-grace-seconds`（既定 30 秒）の猶予後に子を `A`・`exit_status=125` で終局し、
+  `dependency_failed` を監査・通知する。診断だけ行う場合は `--no-dep-auto-fail` を付ける。
+- 失敗した親、service の親、先行ジョブなしは、親の再実行・再投入で回復できるため、
+  既定では終局しない（監査ログ・metrics・`jobqtop deps` による診断のみ）。循環も 0.16.0
+  では検出・報告のみである。
+- キャンセルは `A`・`exit_status=130`・監査 action `cancel` で終局する。`E` はクラッシュ
+  復旧専用で、jobqd の再起動時に `Q` へ戻るため、キャンセルには使わない。0.15 以前の
+  `E` + 監査 action `kill` は起動時に `A`・130 へ移行する。
+- `jobqtop` の削除と rerun は、待機中の子が参照している親を保護する。削除は
+  `delete blocked: ...`、成功済み親の rerun は `rerun blocked: ...` で拒否される。
 
 #### 5.3.8 再試行とステップ再開
 
@@ -1359,6 +1392,6 @@ jobque/                          Cargo.toml (package: jobque, lib: jobque_core)
 初期化・キュー一覧・`explain --dry-run`・backup はステージング DB での実実行と一致を確認済み。
 TUI キーは `src/bin/jobqtop.rs` の `handle_key()` と `tests/tui_pty.py` /
 `tests/tui_control_pty.py` / `tests/tui_defs_pty.py` / `tests/tui_header_pty.py` を根拠に記載した。制御サブコマンドの出力は実 DB で
-`submit` / `list` / `explain` / `history` / `queues` / `dry-run` / `backup` /
+`submit` / `list` / `explain` / `history` / `queues` / `deps` / `dry-run` / `backup` /
 `restore` を実行して確認済み。§5.3.3 の run の 3 例は `explain --dry-run` と
 捨てデーモンでの実行（コンテナ UID と出力）で確認済み。

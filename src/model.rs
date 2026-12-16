@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub const VERSION: &str = "0.15.0";
+pub const VERSION: &str = "0.16.0";
 pub const ID_SUFFIX: &str = ".jobque.local";
 pub const DEFAULT_DB: &str = "~/.local/state/jobque/jobque.db";
 pub const DEFAULT_SOCK: &str = "~/.local/state/jobque/jobqd.sock";

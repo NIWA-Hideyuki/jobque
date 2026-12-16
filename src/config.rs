@@ -11,6 +11,14 @@ fn parse_poll_interval(s: &str) -> std::result::Result<f64, String> {
     Ok(v)
 }
 
+fn parse_dep_scan_interval(s: &str) -> std::result::Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("--dep-scan-interval out of range 0.2..3600: {}", s))?;
+    if !(0.2f64..=3600.0f64).contains(&v) {
+        return Err(format!("--dep-scan-interval out of range 0.2..3600: {}", s));
+    }
+    Ok(v)
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "jobqd", version = VERSION, about = "jobque scheduler / worker daemon")]
 pub struct DaemonArgs {
@@ -63,6 +71,17 @@ pub struct DaemonArgs {
     pub max_active_per_owner: i64,
     /// Directory of secret files referenced by `steps[].secrets`.
     #[arg(long = "secrets-dir")] pub secrets_dir: Option<String>,
+    /// How often the daemon evaluates dependency edges (seconds).
+    #[arg(long = "dep-scan-interval", default_value_t = 5.0,
+          value_parser = parse_dep_scan_interval)]
+    pub dep_scan_interval: f64,
+    /// Grace period before a dead `after` edge is finalized (seconds).
+    #[arg(long = "dep-grace-seconds", default_value_t = 30,
+          value_parser = clap::value_parser!(i64).range(0i64..=86400i64))]
+    pub dep_grace_seconds: i64,
+    /// Report dependency dead edges but never finalize a waiting job.
+    #[arg(long = "no-dep-auto-fail", default_value_t = false)]
+    pub no_dep_auto_fail: bool,
 }
 
 /// The former jobqctl subcommands. With no subcommand jobqtop starts the TUI;
@@ -70,7 +89,12 @@ pub struct DaemonArgs {
 #[derive(Subcommand, Debug)]
 pub enum CtlCmd {
     /// Validate and submit a YAML definition
-    Submit { file: String, #[arg(long = "def-id")] def_id: Option<String> },
+    Submit {
+        file: String,
+        #[arg(long = "def-id")] def_id: Option<String>,
+        /// Allow `after` to name an already failed/cancelled job.
+        #[arg(long = "allow-dead-deps", default_value_t = false)] allow_dead_deps: bool,
+    },
     /// List jobs
     List { #[arg(long)] state: Option<String>, #[arg(long)] class: Option<String> },
     /// Show scheduling explanation for a job, or validate a definition
@@ -89,6 +113,8 @@ pub enum CtlCmd {
     Restore { path: String },
     /// List classes and their limits
     Queues,
+    /// Show jobs waiting on dependency edges and any dependency cycles
+    Deps,
     /// Manage user-added image allowlist entries
     Image { #[command(subcommand)] op: ImageOp },
 }

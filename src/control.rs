@@ -3,6 +3,7 @@
 //! These used to live in the standalone `jobqctl` binary.  Keeping them in the
 //! library means the CLI and the TUI run exactly the same code path, including
 //! the security policy and the guarded backup/restore handling.
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{CtlCmd, ImageOp, TopArgs};
@@ -11,7 +12,7 @@ use crate::model::{JobState, Trigger};
 use crate::policy::{self, SecurityPolicy};
 use crate::submit::{self, SubmitOpts};
 use crate::util::{home_expand, iso_now, validate_id};
-use crate::{inspect, sched, uds, yaml};
+use crate::{deps, inspect, sched, uds, yaml};
 
 pub fn build_policy(args: &TopArgs) -> Result<Arc<SecurityPolicy>, String> {
     SecurityPolicy::build(
@@ -65,7 +66,9 @@ pub fn run(args: &TopArgs, cmd: &CtlCmd) -> Result<Vec<String>, String> {
     let policy = build_policy(args)?;
     let c = ctx(&db, args, &policy);
     match cmd {
-        CtlCmd::Submit { file, def_id } => submit(&c, file, def_id.as_deref()),
+        CtlCmd::Submit { file, def_id, allow_dead_deps } => {
+            submit(&c, file, def_id.as_deref(), *allow_dead_deps)
+        }
         CtlCmd::List { state, class } => list(&db, state.as_deref(), class.as_deref()),
         CtlCmd::Explain {
             job_id: _,
@@ -81,11 +84,12 @@ pub fn run(args: &TopArgs, cmd: &CtlCmd) -> Result<Vec<String>, String> {
         CtlCmd::Backup { path } => backup(&db, path.as_deref()).map(|s| vec![s]),
         CtlCmd::Restore { .. } => unreachable!("restore is handled before opening the DB"),
         CtlCmd::Queues => queues(&db),
+        CtlCmd::Deps => deps_list(&db),
         CtlCmd::Image { op } => image_op(&db, op),
     }
 }
 
-pub fn submit(c: &Ctx, file: &str, def_id: Option<&str>) -> Result<Vec<String>, String> {
+pub fn submit(c: &Ctx, file: &str, def_id: Option<&str>, allow_dead_deps: bool) -> Result<Vec<String>, String> {
     if let Some(id) = def_id {
         validate_id(id)?;
     }
@@ -99,6 +103,30 @@ pub fn submit(c: &Ctx, file: &str, def_id: Option<&str>) -> Result<Vec<String>, 
         c.root,
     )
     .map_err(|e| e.to_string())?;
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if def_id.is_none() {
+        if let Some((target, refs)) =
+            deps::referenced_definition(c.db, c.catalog_dir, &[spec.name.as_str(), stem])
+        {
+            return Err(format!(
+                "spec.dependsOn: definition {} is referenced by {}; submit with --def-id {}",
+                target,
+                refs.join(", "),
+                target
+            ));
+        }
+    }
+    if let Some(cycle) = deps::definition_cycle(
+        c.db,
+        Some(c.catalog_dir),
+        def_id.or(Some(stem)),
+        &spec,
+    ) {
+        return Err(format!("spec.dependsOn: {}", cycle));
+    }
     let extra = c.db.list_allowed_images().unwrap_or_default();
     c.policy.validate_spec(&spec, &extra)?;
     let opts = SubmitOpts {
@@ -107,9 +135,40 @@ pub fn submit(c: &Ctx, file: &str, def_id: Option<&str>) -> Result<Vec<String>, 
         schedule_run: None,
         actor: &submit::whoami(),
         sched_overlap_hold: false,
+        allow_dead_deps,
     };
     let ids = submit::submit_spec(c.db, &spec, &opts)?;
     Ok(vec![format!("submitted: {}", ids.join(", "))])
+}
+
+/// List every active job that is waiting on a dependency edge, grouped by
+/// reason, plus the wait-for cycles found in the current job set.
+pub fn deps_list(db: &Db) -> Result<Vec<String>, String> {
+    let diag = deps::diagnose(db)?;
+    let mut out = Vec::new();
+    if diag.waiting.is_empty() && diag.cycles.is_empty() {
+        out.push("(no dependency waits or cycles)".into());
+        return Ok(out);
+    }
+    if !diag.waiting.is_empty() {
+        out.push(format!("{:<18} {:<3} {:<18} {}", "JOB", "ST", "DEFINITION", "REASON"));
+        for w in &diag.waiting {
+            out.push(format!(
+                "{:<18} {:<3} {:<18} {}",
+                w.job_id,
+                w.state,
+                w.definition_id.as_deref().unwrap_or("-"),
+                w.reasons.join("; ")
+            ));
+        }
+    }
+    if !diag.cycles.is_empty() {
+        out.push("dependency cycles:".into());
+        for cycle in &diag.cycles {
+            out.push(format!("  {}", cycle.join(" -> ")));
+        }
+    }
+    Ok(out)
 }
 
 pub fn list(db: &Db, state: Option<&str>, class: Option<&str>) -> Result<Vec<String>, String> {
@@ -176,6 +235,20 @@ pub fn dry_run(c: &Ctx, file: &str) -> Result<Vec<String>, String> {
     c.policy
         .validate_spec(&spec, &extra)
         .map_err(|e| format!("valid: no\nerror: {}", e))?;
+    crate::deps::validate_after(c.db, &spec.after, false)
+        .map_err(|e| format!("valid: no\nerror: {}", e))?;
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if let Some(cycle) = crate::deps::definition_cycle(
+        c.db,
+        Some(c.catalog_dir),
+        Some(stem),
+        &spec,
+    ) {
+        return Err(format!("valid: no\nerror: spec.dependsOn: {}", cycle));
+    }
     let conn = c.db.reader();
     let queued: i64 = conn
         .query_row(

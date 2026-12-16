@@ -74,6 +74,7 @@ pub fn render(db: &Db) -> Result<String> {
     out.push_str(&format!("jobque_run_seconds_total {}\n", total_run));
     drop(st);
     drop(c);
+    out.push_str(&crate::deps::metrics_text(db));
     Ok(out)
 }
 

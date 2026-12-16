@@ -92,7 +92,7 @@ fn write_def_atomic(path: &Path, data: &str) -> Result<()> {
     Ok(())
 }
 
-fn def_files(dir: &str) -> Vec<(String, PathBuf)> {
+pub(crate) fn def_files(dir: &str) -> Vec<(String, PathBuf)> {
     let base = PathBuf::from(crate::util::home_expand(dir));
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&base) {
@@ -327,6 +327,7 @@ pub fn periodic_scan(db: &Db, catalog_dir: &str, allowed_root: &str) -> Result<(
             let opts = SubmitOpts {
                 definition_id: Some(&s.def_id), trigger: Trigger::Schedule, schedule_run: Some(run_no),
                 actor: "schedule", sched_overlap_hold: forced_hold,
+                allow_dead_deps: false,
             };
             submit::submit_spec(db, &spec, &opts)?;
             db.set_definition_submitted(&s.def_id, &iso_now())?;

@@ -1,6 +1,6 @@
 //! Scheduler: weighted round robin across classes, aging, resource fills, dequeue.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use crate::db::{Db, Result};
 use crate::model::*;
 use crate::util::{epoch_now, iso_from, iso_now, iso_to, parse_memory};
@@ -161,60 +161,10 @@ pub fn array_quota_block(c: &Connection, j: &Job) -> Result<Option<String>> {
 
 /// Check every dependency edge. Returns `Some(reason)` when the job must wait.
 /// `dependsOn` is satisfied by the newest job of that definition reaching
-/// archive with exit_status 0; `after` names an explicit job id.
+/// archive with exit_status 0; `after` names an explicit job id. The edge
+/// semantics live in `deps::blocking_reason` so diagnosis cannot drift.
 pub fn dependency_block(c: &Connection, j: &Job) -> Result<Option<String>> {
-    for dep in &j.deps {
-        match dep {
-            Dep::Def(def_id) => {
-                let row: Option<(String, Option<i64>, String)> = c
-                    .query_row(
-                        "SELECT job_id,exit_status,state FROM jobs WHERE definition_id=? AND job_id<>? ORDER BY seq DESC LIMIT 1",
-                        params![def_id, j.job_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                match row {
-                    None => return Ok(Some(format!("waiting for definition {}: no prior job", def_id))),
-                    Some((id, status, state)) => {
-                        if state != "A" || status != Some(0) {
-                            return Ok(Some(format!(
-                                "waiting for definition {}: newest job {} is {}{}",
-                                def_id,
-                                id,
-                                state,
-                                status.map(|s| format!(" exit={}", s)).unwrap_or_default()
-                            )));
-                        }
-                    }
-                }
-            }
-            Dep::Job(job_id) => {
-                let row: Option<(String, Option<i64>)> = c
-                    .query_row(
-                        "SELECT state,exit_status FROM jobs WHERE job_id=?",
-                        params![job_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                match row {
-                    None => return Ok(Some(format!("waiting for job {}: not found", job_id))),
-                    Some((state, status)) => {
-                        if state != "A" || status != Some(0) {
-                            return Ok(Some(format!(
-                                "waiting for job {}: state {}{}",
-                                job_id,
-                                state,
-                                status.map(|s| format!(" exit={}", s)).unwrap_or_default()
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
+    crate::deps::blocking_reason(c, j)
 }
 
 fn fits(j: &Job, used: &ResourcesUsed, _total: &ResourcesUsed) -> bool {
@@ -312,6 +262,9 @@ pub fn explain_with(db: &Db, job_id: &str, sched: Option<&Scheduler>) -> Result<
     {
         let conn = db.reader();
         if let Some(r) = dependency_block(&conn, &j).unwrap_or(None) {
+            reasons.push(r);
+        }
+        for r in crate::deps::additional_reasons(&conn, &j).unwrap_or_default() {
             reasons.push(r);
         }
         if let Some(r) = array_quota_block(&conn, &j).unwrap_or(None) {
@@ -412,6 +365,7 @@ spec:
             schedule_run: None,
             actor: "tester",
             sched_overlap_hold: false,
+            allow_dead_deps: false,
         };
         let ids = submit::submit_spec(&db, &spec, &opts).expect("submit array");
         assert_eq!(ids.len(), 2);

@@ -120,6 +120,20 @@ DSN（Data Source Name）は「データの置き場所」を表す論理パス�
   ファイル名を指定。DB には参照だけを保存し、値は実行時に読む。
 - 回帰: `tests/e2e_api.sh`（API、SDK、ロール、テンプレート、依存、再開、通知）。
 
+## 0.16 の依存辺保護
+
+- `after` は実在するジョブだけを指定できる。失敗・キャンセル済みの親は
+  `--allow-dead-deps` がない限り拒否する。定義の `dependsOn` 循環、自己依存の初回、
+  array の自己依存も投入時に拒否する。
+- jobqd は `--dep-scan-interval` ごとに待機グラフを診断する。`jobqtop deps` で待機理由と
+  循環を一覧でき、`explain` は循環成員を表示する。監査 action は `dependency_stuck` /
+  `dependency_cycle`、metrics は `jobque_dependency_*`。
+- 削除された `after` 親は `--dep-grace-seconds` 後に `A`・125 で終局する
+  （`--no-dep-auto-fail` で診断のみ）。
+- キャンセルは `A`・130・監査 `cancel`。`E` はクラッシュ復旧専用。
+- 回帰: `tests/e2e_deps.sh`（静的拒否、--def-id ガード、kill の再起動耐久、欠落 after の
+  125 終局、実行時循環の診断）。
+
 ## 使い方
 
 ```sh
@@ -156,9 +170,10 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 
 | 検証 | コマンド | 結果 |
 | --- | --- | --- |
-| 単体/結合テスト | `cargo test` | 70 (lib) + 4 (jobqtop) + 20 (integration) = 94 全通過 |
+| 単体/結合テスト | `cargo test` | 72 (lib) + 4 (jobqtop) + 26 (integration) = 102 全通過 |
 | 通常フロー | `bash tests/e2e.sh` | Q→R→A、stdout/stderr への DSN（allowed-root 配下の論理パス）書込み、監査 4 行、UDS PING、メトリクス、0600 バックアップを確認 |
-| UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→E を実 DB で確認 |
+| UDS 制御 | `bash tests/e2e_control.sh` | PRIO+2→7、PAUSE→S、RESUME→R、KILL→A(130) を実 DB で確認 |
+| 依存辺 | `bash tests/e2e_deps.sh` | 定義循環・未知 after・array 自己依存の拒否、--def-id ガード、kill の再起動耐久、欠落 after の A/125 終局、実行時循環と metrics を確認 |
 | Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・名前付きボリュームの `-v`）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
 | イメージ許可リスト | `bash tests/e2e_user_images.sh` | `image add` で dry-run が通り `remove` で再び拒否、実コンテナ実行（ubuntu:latest）が完了することを確認 |
 | TUI | `python3 tests/tui_pty.py` | PTY 上でヘッダ・ job 行・F キーバーを描画、F4 フィルタ／F12 詳細のキー経路、exit code 0 を確認 |

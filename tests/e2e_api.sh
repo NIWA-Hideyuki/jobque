@@ -282,6 +282,6 @@ HR=$(api POST /v1/jobs ci-token-0123456789abcdef "$TD/held.yaml")
 HID=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["ids"][0])' <<<"$HR")
 [ "$(api GET "/v1/jobs/$HID" "view-token-0123456789abcdef" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')" = "H" ]
 api POST "/v1/jobs/$HID/cancel" ci-token-0123456789abcdef >/dev/null
-[ "$(api GET "/v1/jobs/$HID" "view-token-0123456789abcdef" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')" = "E" ]
+[ "$(api GET "/v1/jobs/$HID" "view-token-0123456789abcdef" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')" = "A" ]
 
 echo "E2E API OK"

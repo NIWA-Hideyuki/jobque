@@ -7,6 +7,7 @@ pub mod yaml;
 pub mod schedule;
 pub mod submit;
 pub mod sched;
+pub mod deps;
 pub mod exec;
 pub mod catalog;
 pub mod uds;

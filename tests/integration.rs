@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jobque_core::catalog;
 use jobque_core::db::Db;
+use jobque_core::deps;
 use jobque_core::exec::{self, RunnerConfig};
 use jobque_core::model::*;
 use jobque_core::sched::{self, Scheduler};
@@ -706,4 +707,286 @@ spec:
         &SubmitOpts { actor: "test", ..Default::default() },
         "carol", 1000,
     ).unwrap();
+}
+
+#[test]
+fn after_unknown_id_is_rejected_at_submit() {
+    let d = db();
+    let s = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: after-unknown }
+spec:
+  after: ["999.jobque.local"]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let e = submit::submit_spec(
+        &d,
+        &s,
+        &SubmitOpts { actor: "test", ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(e.contains("spec.after[0]"), "{e}");
+    assert!(e.contains("not found"), "{e}");
+}
+
+#[test]
+fn after_failed_parent_requires_allow_dead_deps() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: dead-parent }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d,
+        &parent,
+        &SubmitOpts { definition_id: Some("dead-parent"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    d.set_fields(&pids[0], &[("state", "A".into()), ("exit_status", "7".into())]).unwrap();
+    let child_text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: dead-child }
+spec:
+  after: ["PARENT"]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#.replace("PARENT", &pids[0]);
+    let child = spec(&child_text);
+    let e = submit::submit_spec(
+        &d,
+        &child,
+        &SubmitOpts { definition_id: Some("dead-child"), actor: "test", ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(e.contains("spec.after[0]") && e.contains("exit=7"), "{e}");
+    let ids = submit::submit_spec(
+        &d,
+        &child,
+        &SubmitOpts {
+            definition_id: Some("dead-child"),
+            actor: "test",
+            allow_dead_deps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids.len(), 1);
+}
+
+#[test]
+fn array_self_dependency_and_unseeded_self_dependency_are_rejected() {
+    let d = db();
+    let arr = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: arrself }
+spec:
+  dependsOn: [arrself]
+  array:
+    count: 2
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let e = submit::submit_spec(
+        &d,
+        &arr,
+        &SubmitOpts { definition_id: Some("arrself"), actor: "test", ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(e.contains("array job cannot depend on its own definition"), "{e}");
+
+    let once = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: selfonly }
+spec:
+  dependsOn: [selfonly]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let e = submit::submit_spec(
+        &d,
+        &once,
+        &SubmitOpts { definition_id: Some("selfonly"), actor: "test", ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(e.contains("has no prior job"), "{e}");
+
+    // A bootstrap run without the self-edge makes the next submission legal.
+    let boot = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: selfonly }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    submit::submit_spec(
+        &d,
+        &boot,
+        &SubmitOpts { definition_id: Some("selfonly"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    let ids = submit::submit_spec(
+        &d,
+        &once,
+        &SubmitOpts { definition_id: Some("selfonly"), actor: "test", ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(ids.len(), 1);
+}
+
+#[test]
+fn dependency_cycle_is_detected_by_the_wait_for_graph() {
+    let d = db();
+    let a = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: cyc-a }
+spec:
+  dependsOn: [cyc-b]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let b = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: cyc-b }
+spec:
+  dependsOn: [cyc-a]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let a_id = submit::submit_spec(
+        &d, &a,
+        &SubmitOpts { definition_id: Some("cyc-a"), actor: "test", ..Default::default() },
+    ).unwrap()[0].clone();
+    let b_id = submit::submit_spec(
+        &d, &b,
+        &SubmitOpts { definition_id: Some("cyc-b"), actor: "test", ..Default::default() },
+    ).unwrap()[0].clone();
+    let diag = deps::diagnose(&d).unwrap();
+    assert_eq!(diag.cycles.len(), 1, "cycles: {:?}", diag.cycles);
+    let mut members = diag.cycles[0].clone();
+    members.sort();
+    let mut expected = vec![a_id, b_id];
+    expected.sort();
+    assert_eq!(members, expected);
+    let mut sched_state = Scheduler::default();
+    assert!(sched::dequeue_one(&d, &mut sched_state).unwrap().is_none());
+}
+
+#[test]
+fn cancel_archives_with_130_and_is_not_requeued() {
+    let d = db();
+    let s = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: cancel-me }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/sleep", "30"]
+"#);
+    let id = submit(&d, &s)[0].clone();
+    d.set_fields(&id, &[("state", "R".into())]).unwrap();
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "local".into();
+    exec::kill_job(&d, &cfg, &id, "test").unwrap();
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(130));
+    let actions: Vec<String> = d.audit_rows(Some("jobs"), Some(&id), None).unwrap()
+        .into_iter().map(|r| r.action).collect();
+    assert!(actions.iter().any(|a| a == "cancel"), "{actions:?}");
+
+    // The old E->Q crash recovery must not resurrect a cancellation.
+    exec::recover_on_start(&d, &cfg).unwrap();
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(130));
+
+    // A pre-0.16 cancellation is E + audit action `kill`; recovery must
+    // finalize it instead of requeueing it.
+    let legacy = submit(&d, &s)[0].clone();
+    d.set_fields(
+        &legacy,
+        &[
+            ("state", "E".into()),
+            ("finished_at", iso_now()),
+        ],
+    )
+    .unwrap();
+    d.audit("test", "kill", "jobs", &legacy, "{}").unwrap();
+    exec::recover_on_start(&d, &cfg).unwrap();
+    let j = d.get_job(&legacy).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(130));
+}
+
+#[test]
+fn delete_and_rerun_guards_see_waiting_dependents() {
+    let d = db();
+    let parent = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: guard-parent }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let pids = submit::submit_spec(
+        &d, &parent,
+        &SubmitOpts { definition_id: Some("guard-parent"), actor: "test", ..Default::default() },
+    ).unwrap();
+    d.set_fields(&pids[0], &[("state", "A".into()), ("exit_status", "0".into())]).unwrap();
+    let child_text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: guard-child }
+spec:
+  after: ["PARENT"]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#.replace("PARENT", &pids[0]);
+    let child = spec(&child_text);
+    submit::submit_spec(
+        &d, &child,
+        &SubmitOpts { definition_id: Some("guard-child"), actor: "test", ..Default::default() },
+    ).unwrap();
+
+    let msg = deps::delete_block(&d, &pids[0]).unwrap().unwrap();
+    assert!(msg.contains("delete blocked"), "{msg}");
+    let err = submit::rerun_job(&d, &pids[0], "test").unwrap_err();
+    assert!(err.contains("rerun blocked"), "{err}");
+
+    // Deleting the parent externally (not through the guard) makes the
+    // `after` edge dead; the daemon scan finalizes the child with 125.
+    d.delete_job(&pids[0]).unwrap();
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "local".into();
+    deps::scan(&d, &cfg, 0, true).unwrap();
+    let child_job = d.list_jobs(None, None).unwrap()
+        .into_iter().find(|j| j.job_name == "guard-child").unwrap();
+    assert_eq!(child_job.state, JobState::A);
+    assert_eq!(child_job.exit_status, Some(125));
 }

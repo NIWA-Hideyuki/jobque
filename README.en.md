@@ -96,6 +96,24 @@ production use on Windows/macOS hosts, or SQLite on a network filesystem.
 - **Static distribution** — musl release tarballs, a Dockerfile and a GitHub
   Actions release workflow.
 
+## Dependency safety in 0.16
+
+- `after` must name an existing job. A failed/cancelled parent is rejected
+  unless `--allow-dead-deps` is passed. Definition-level `dependsOn` cycles,
+  an unseeded self-dependency, and an array depending on its own definition
+  are rejected at submit time.
+- jobqd diagnoses the wait-for graph every `--dep-scan-interval` seconds.
+  `jobqtop deps` lists waiting jobs and cycles, and `explain` shows cycle
+  members. Audit actions are `dependency_stuck` / `dependency_cycle`; metrics
+  are `jobque_dependency_*`.
+- An `after` target that disappeared is finalized as `A`/125 after
+  `--dep-grace-seconds` (`--no-dep-auto-fail` keeps it diagnostic-only).
+- Cancellation is now `A`/130 with audit action `cancel`; `E` is reserved for
+  crash recovery and is requeued on restart.
+- Regression: `tests/e2e_deps.sh`.
+
+## Usage
+
 The core is still the same small design: SQLite + a Unix socket + three
 binaries (`jqinit`, `jobqd`, `jobqtop`). Docker is the default executor; the
 host-local runner exists only for tests and requires an explicit opt-in.

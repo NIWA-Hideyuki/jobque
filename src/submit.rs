@@ -17,11 +17,14 @@ pub struct SubmitOpts<'a> {
     pub actor: &'a str,
     /// Periodic `overlap: queue`: insert as H with SCHED_OVERLAP hold.
     pub sched_overlap_hold: bool,
+    /// Allow `after` to name a job that is already A-failed or E.  The
+    /// default rejects it so a typo cannot create a permanent wait.
+    pub allow_dead_deps: bool,
 }
 
 impl<'a> Default for SubmitOpts<'a> {
     fn default() -> Self {
-        Self { definition_id: None, trigger: Trigger::Manual, schedule_run: None, actor: "user", sched_overlap_hold: false }
+        Self { definition_id: None, trigger: Trigger::Manual, schedule_run: None, actor: "user", sched_overlap_hold: false, allow_dead_deps: false }
     }
 }
 
@@ -105,8 +108,40 @@ pub fn submit_spec_as(
     let mut deps: Vec<Dep> = Vec::new();
     for d in &spec.depends_on { deps.push(Dep::Def(d.clone())); }
     for j in &spec.after { deps.push(Dep::Job(j.clone())); }
+    if let Some(def) = opts.definition_id.filter(|s| !s.is_empty()) {
+        if let Some(cycle) = crate::deps::definition_cycle(db, None, Some(def), spec) {
+            return Err(format!("spec.dependsOn: {}", cycle));
+        }
+    }
     let mut ids = Vec::with_capacity(tasks.len());
     db.tx(|c| {
+        crate::deps::validate_after_conn(c, &spec.after, opts.allow_dead_deps)?;
+        if let Some(def) = opts.definition_id.filter(|s| !s.is_empty()) {
+            let self_dep = spec.depends_on.iter().any(|d| d == def);
+            if self_dep && spec.array.is_some() {
+                return Err(
+                    "spec.dependsOn: an array job cannot depend on its own definition \
+                     (its elements would wait on each other)"
+                        .into(),
+                );
+            }
+            if self_dep {
+                let prior: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE definition_id=?",
+                        rusqlite::params![def],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if prior == 0 {
+                    return Err(format!(
+                        "spec.dependsOn: self-dependency {} has no prior job; submit a \
+                         bootstrap run without dependsOn first",
+                        def
+                    ));
+                }
+            }
+        }
         // Fairness: cap one owner's active jobs (running + queued). The check
         // runs inside the same write transaction as the inserts, and the whole
         // array is rejected atomically when it would exceed the cap.
@@ -185,6 +220,9 @@ pub fn submit_spec_as(
 /// Re-run a job regardless of state: back to Q, attempt+1, clear container.
 /// Does not consume retry_limit and does not reinitialize the environment.
 pub fn rerun_job(db: &Db, job_id: &str, actor: &str) -> Result<()> {
+    if let Some(msg) = crate::deps::rerun_block(db, job_id)? {
+        return Err(msg);
+    }
     db.tx(|c| {
         let j = c.query_row("SELECT attempt FROM jobs WHERE job_id=?", [job_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
         let now = iso_now();

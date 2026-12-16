@@ -417,15 +417,17 @@ pub fn kill_job(db: &Db, cfg: &RunnerConfig, id: &str, actor: &str) -> Result<()
         db,
         id,
         &[
-            ("state", "E".into()),
+            ("state", "A".into()),
+            ("exit_status", "130".into()),
             ("finished_at", iso_now()),
             ("container_id", "".into()),
             ("lease_expires_at", "".into()),
+            ("suspended_at", "".into()),
         ],
     );
     // The container is already stopped, so no step can still be writing here.
     remove_scratch(cfg, id, None);
-    audit(db, "kill", id, &serde_json::json!({"actor": actor}).to_string());
+    audit(db, "cancel", id, &serde_json::json!({"actor": actor}).to_string());
     Ok(())
 }
 
@@ -1375,9 +1377,37 @@ pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
         );
     }
 
-    // 4. Retry states left by a previous process go back to Q.
+    // 4. Retry states left by a previous process go back to Q.  An E left by
+    // the pre-0.16 kill path (audit action `kill`) is a cancellation, not a
+    // crash: finalize it as A/130 so an upgrade cannot resurrect it.
     for j in &jobs {
         if matches!(j.state, JobState::E | JobState::T) {
+            if j.state == JobState::E {
+                let cancelled = db
+                    .audit_rows(Some("jobs"), Some(&j.job_id), None)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|r| r.action == "kill" || r.action == "cancel");
+                if cancelled {
+                    db.set_fields(
+                        &j.job_id,
+                        &[
+                            ("state", "A".into()),
+                            ("exit_status", "130".into()),
+                            ("lease_expires_at", "".into()),
+                            ("container_id", "".into()),
+                            ("suspended_at", "".into()),
+                        ],
+                    )?;
+                    audit(
+                        db,
+                        "cancel",
+                        &j.job_id,
+                        "{\"actor\":\"recovery\",\"legacy\":\"E\"}",
+                    );
+                    continue;
+                }
+            }
             db.set_fields(
                 &j.job_id,
                 &[("state", "Q".into()), ("queued_at", iso_now())],

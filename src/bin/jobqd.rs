@@ -9,7 +9,7 @@ use jobque_core::db::Db;
 use jobque_core::exec::{self, RunnerConfig};
 use jobque_core::model::JobState;
 use jobque_core::util::{epoch_now, iso_now, iso_to};
-use jobque_core::{catalog, http, metrics, sched, uds};
+use jobque_core::{catalog, deps, http, metrics, sched, uds};
 
 fn main() {
     let args = DaemonArgs::parse();
@@ -133,7 +133,9 @@ fn main() {
         if let Some(v) = db.meta_get("wrr_credit_cls") { scheduler.credit_cls = v; }
     }
     let poll = Duration::from_secs_f64(args.poll_interval);
+    let dep_scan = Duration::from_secs_f64(args.dep_scan_interval);
     let mut last_metrics = Instant::now();
+    let mut last_dep_scan = Instant::now();
     // M17: audit retention runs once at startup and then at least daily.
     if let Err(e) = db.audit_retention(args.audit_days) { eprintln!("jobqd: audit retention: {}", e); }
     let mut last_retention = Instant::now();
@@ -162,6 +164,17 @@ fn main() {
         if last_retention.elapsed() >= Duration::from_secs(86400) {
             if let Err(e) = db.audit_retention(args.audit_days) { eprintln!("jobqd: audit retention: {}", e); }
             last_retention = Instant::now();
+        }
+        if last_dep_scan.elapsed() >= dep_scan {
+            if let Err(e) = deps::scan(
+                &db,
+                &cfg,
+                args.dep_grace_seconds,
+                !args.no_dep_auto_fail,
+            ) {
+                eprintln!("jobqd: dependency scan: {}", e);
+            }
+            last_dep_scan = Instant::now();
         }
         if last_metrics.elapsed() >= Duration::from_secs(5) {
             if let Err(e) = metrics::write(&db, &args.metrics) { eprintln!("jobqd: metrics: {}", e); }

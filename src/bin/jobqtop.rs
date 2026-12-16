@@ -22,7 +22,7 @@ use jobque_core::db::Db;
 use jobque_core::model::*;
 use jobque_core::policy::SecurityPolicy;
 use jobque_core::util::{epoch_now, home_expand, iso_to, parse_memory, resolve_logical, validate_id};
-use jobque_core::{catalog, inspect, uds, yaml};
+use jobque_core::{catalog, deps, inspect, uds, yaml};
 use jobque_core::submit::{self, SubmitOpts};
 
 /// Resource bounds: the TUI never loads or displays an unbounded list.
@@ -1280,7 +1280,11 @@ impl App {
                 1 => submit::hold_job(&self.db, id, "user", true).map(|_| "held".to_string()),
                 2 => submit::hold_job(&self.db, id, "user", false).map(|_| "released".to_string()),
                 3 => submit::rerun_job(&self.db, id, "user").map(|_| "rerun".to_string()),
-                4 => self.db.delete_job(id).map(|_| "deleted".to_string()),
+                4 => match deps::delete_block(&self.db, id) {
+                    Ok(Some(msg)) => Err(msg),
+                    Ok(None) => self.db.delete_job(id).map(|_| "deleted".to_string()),
+                    Err(e) => Err(e),
+                },
                 5 => uds::send(&path, &format!("PAUSE {}", id)),
                 6 => uds::send(&path, &format!("RESUME {}", id)),
                 7 => uds::send(&path, &format!("KILL {}", id)),
@@ -1325,7 +1329,7 @@ impl App {
         }
         let actor = submit::whoami();
         let opts = SubmitOpts { definition_id: Some(&def_id), trigger: Trigger::Manual,
-            schedule_run: None, actor: &actor, sched_overlap_hold: false };
+            schedule_run: None, actor: &actor, sched_overlap_hold: false, allow_dead_deps: false };
         match submit::submit_spec(&self.db, &spec, &opts) {
             Ok(ids) => {
                 self.status = format!("submitted {}", ids.join(", "));
@@ -1432,7 +1436,7 @@ impl App {
         }
         let actor = submit::whoami();
         let opts = SubmitOpts { definition_id: Some(&d.def_id), trigger: Trigger::Manual,
-            schedule_run: None, actor: &actor, sched_overlap_hold: false };
+            schedule_run: None, actor: &actor, sched_overlap_hold: false, allow_dead_deps: false };
         match submit::submit_spec(&self.db, &spec, &opts) {
             Ok(ids) => {
                 self.status = format!("Submitted job {}", ids.join(", "));
