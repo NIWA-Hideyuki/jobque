@@ -142,6 +142,17 @@ def seed(db, n):
     con.close()
 
 
+def own_tty():
+    """Make the pty (fd 0 after Popen's dup) this child's controlling tty.
+
+    crossterm's terminal::size() opens /dev/tty before falling back to stdout.
+    Without a controlling tty of its own the child inherits the test runner's
+    terminal and draws for that size instead of the pty size set below.
+    """
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 def run(db, workdir):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -149,7 +160,8 @@ def run(db, workdir):
     proc = subprocess.Popen(
         [os.path.join(BIN, "jobqtop"), "--db", db, "--socket", workdir + "/s.sock",
          "--allowed-root", workdir + "/root", "--catalog-dir", workdir + "/defs", "-d", "2"],
-        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        preexec_fn=own_tty)
     os.close(slave)
     data = b""
     end = time.time() + 1.5

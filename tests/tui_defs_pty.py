@@ -11,6 +11,13 @@ BIN = os.path.join(ROOT, "target", "debug")
 HEADER = "jobque "
 
 
+def own_tty():
+    """Give the pty child its own controlling terminal so crossterm reads the
+    pty size from /dev/tty instead of the test runner's terminal."""
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 def strip(s):
     return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[\(\)][A-Za-z0-9]|\x1b[=>]", "", s)
 
@@ -39,7 +46,7 @@ def launch(args):
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
     env = dict(os.environ, TERM="xterm-256color", EDITOR="true")
     p = subprocess.Popen([os.path.join(BIN, "jobqtop")] + args, stdin=s, stdout=s, stderr=s,
-                         env=env, close_fds=True)
+                         env=env, close_fds=True, preexec_fn=own_tty)
     os.close(s)
     return m, p
 

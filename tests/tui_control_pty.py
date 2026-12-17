@@ -6,6 +6,13 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN = os.path.join(ROOT, "target", "debug")
 
 
+def own_tty():
+    """Give the pty child its own controlling terminal so crossterm reads the
+    pty size from /dev/tty instead of the test runner's terminal."""
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 def strip_ansi(s):
     return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[\(\)][A-Za-z0-9]|\x1b[=>]", "", s)
 
@@ -59,7 +66,8 @@ spec:
     p = subprocess.Popen(
         [os.path.join(BIN, "jobqtop"), "--db", db, "--socket", sock,
          "--allowed-root", root, "--catalog-dir", cat, "-d", "2"],
-        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        preexec_fn=own_tty)
     os.close(slave)
     try:
         read_available(master, 0.8)
