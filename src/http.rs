@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -29,6 +29,20 @@ pub type Result<T> = std::result::Result<T, String>;
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
+/// Upper bound on concurrent API connections and on the time a client may
+/// take to deliver one request.  Without both, a token-less slowloris can
+/// create unbounded threads (each holding a read timeout of 10s per recv) and
+/// exhaust memory before authentication ever runs.
+const MAX_CONNECTIONS: usize = 128;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnGuard;
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
@@ -60,6 +74,12 @@ struct TokenEntry {
     token: String,
     #[serde(default = "default_role")]
     role: String,
+    /// Secret references this token may use in `steps[].secrets`.  A submit
+    /// token without this list cannot use secrets at all; admin tokens are
+    /// unrestricted.  This keeps a CI token from reading every file in
+    /// `--secrets-dir` just by naming it.
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 fn default_role() -> String {
@@ -70,6 +90,7 @@ fn default_role() -> String {
 struct Principal {
     name: String,
     role: Role,
+    secrets: Vec<String>,
 }
 
 pub struct HttpCtx {
@@ -162,7 +183,7 @@ fn authenticate(ctx: &HttpCtx, req: &Request) -> Result<Principal> {
         if constant_time_eq(token.as_bytes(), entry.token.as_bytes()) {
             let role = Role::parse(&entry.role)
                 .ok_or_else(|| format!("token {}: unknown role {}", entry.name, entry.role))?;
-            return Ok(Principal { name: entry.name, role });
+            return Ok(Principal { name: entry.name, role, secrets: entry.secrets });
         }
     }
     Err("invalid token".into())
@@ -220,11 +241,14 @@ fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
     (path.to_string(), query)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request> {
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end;
     loop {
+        if Instant::now() >= deadline {
+            return Err("request timeout".into());
+        }
         let n = stream.read(&mut chunk).map_err(|e| format!("read: {}", e))?;
         if n == 0 {
             return Err("connection closed before headers".into());
@@ -275,6 +299,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request> {
     }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return Err("request timeout".into());
+        }
         let n = stream.read(&mut chunk).map_err(|e| format!("read body: {}", e))?;
         if n == 0 {
             return Err("connection closed before body".into());
@@ -445,10 +472,35 @@ fn route(ctx: &Arc<HttpCtx>, req: &Request) -> Response {
         } else {
             body.to_string()
         };
-        let spec = match yaml::parse_with_extends(&text, "", &ctx.catalog_dir, Some(&ctx.db), Some(&ctx.root)) {
+        let spec = match yaml::parse_with_extends(
+            &text,
+            "",
+            &ctx.catalog_dir,
+            Some(&ctx.db),
+            Some(&ctx.root),
+        ) {
             Ok(s) => s,
             Err(e) => return Response::error(400, format!("invalid definition: {}", e)),
         };
+        // Secrets are operator files, not tenant files: a submit token may
+        // only reference the ones listed in its token-entry `secrets` array
+        // (admin tokens are unrestricted).  Without this check any CI token
+        // could print every secret in --secrets-dir from its container.
+        if !principal.role.is_admin() {
+            for step in &spec.steps {
+                for reference in step.secrets.values() {
+                    if !principal.secrets.iter().any(|s| s == reference) {
+                        return Response::error(
+                            403,
+                            format!(
+                                "secret '{}' is not enabled for token '{}'",
+                                reference, principal.name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         let extra = if ctx.policy.user_images_allowed {
             ctx.db.list_allowed_images().unwrap_or_default()
         } else {
@@ -551,7 +603,8 @@ fn route(ctx: &Arc<HttpCtx>, req: &Request) -> Response {
 fn serve_conn(mut stream: TcpStream, ctx: Arc<HttpCtx>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let req = match read_request(&mut stream) {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let req = match read_request(&mut stream, deadline) {
         Ok(r) => r,
         Err(e) => {
             let resp = Response::error(400, e);
@@ -619,10 +672,24 @@ pub fn serve(listen: &str, allow_public: bool, ctx: Arc<HttpCtx>) -> Result<()> 
             }
         };
         let ctx = Arc::clone(&ctx);
-        if let Err(e) = std::thread::Builder::new()
+        // Refuse rather than spawn an unbounded number of pre-auth threads.
+        if ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+            let mut stream = stream;
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = write_response(&mut stream, &Response::error(503, "too many connections"));
+            continue;
+        }
+        let spawned = std::thread::Builder::new()
             .name("jobq-http".into())
-            .spawn(move || serve_conn(stream, ctx))
-        {
+            .spawn(move || {
+                let _guard = ConnGuard;
+                serve_conn(stream, ctx);
+            });
+        if let Err(e) = spawned {
+            // The guard lives inside the thread; decrement here when no
+            // thread was started.
+            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
             eprintln!("jobqd: HTTP client thread: {}", e);
         }
     }

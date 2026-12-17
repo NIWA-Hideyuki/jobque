@@ -322,6 +322,7 @@ pub fn periodic_scan(db: &Db, catalog_dir: &str, allowed_root: &str) -> Result<(
             }
         }
 
+        let mut ran = submit_job;
         if submit_job {
             let run_no = s.run_count + 1;
             let opts = SubmitOpts {
@@ -329,8 +330,17 @@ pub fn periodic_scan(db: &Db, catalog_dir: &str, allowed_root: &str) -> Result<(
                 actor: "schedule", sched_overlap_hold: forced_hold,
                 allow_dead_deps: false,
             };
-            submit::submit_spec(db, &spec, &opts)?;
-            db.set_definition_submitted(&s.def_id, &iso_now())?;
+            // A quota/validation failure for one definition must not turn
+            // every scan into a retry storm: log it, consume this occurrence
+            // (next_run_at advances below), and keep the other schedules
+            // firing.
+            match submit::submit_spec(db, &spec, &opts) {
+                Ok(_) => db.set_definition_submitted(&s.def_id, &iso_now())?,
+                Err(e) => {
+                    crate::jlog!("schedule {} submit failed: {}", s.def_id, e);
+                    ran = false;
+                }
+            }
         }
 
         let anchor = s.start_on.clone().unwrap_or_else(|| date_in_tz(&d.created_at, &s.timezone));
@@ -345,7 +355,6 @@ pub fn periodic_scan(db: &Db, catalog_dir: &str, allowed_root: &str) -> Result<(
             }
         }
         let fired = s.fired_count + 1;
-        let ran = submit_job;
         db.tx(|c| {
             crate::db::upsert_schedule_tx(c, &Schedule { next_run_at: iso_from(next), fired_count: fired,
                 run_count: s.run_count + if ran { 1 } else { 0 }, last_run_at: if ran { Some(iso_now()) } else { s.last_run_at.clone() },

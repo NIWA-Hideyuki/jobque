@@ -140,6 +140,20 @@ fn active_jobs(c: &Connection) -> Result<Vec<ActiveJob>> {
 /// Evaluate one edge for the job `job_id`.  `job_id` is excluded from the
 /// `dependsOn` newest-job lookup, matching the scheduler's SQL exactly.
 pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<EdgeEval> {
+    // A self-dependency (`dependsOn: [<own definition>]`) is the run-to-run
+    // serialization idiom: it must wait for the previous run, not for the
+    // newest other run.  The latter turns two concurrently queued runs into a
+    // mutual wait (A waits for B, B waits for A) that the cycle scan then
+    // fails as a deadlock.  Resolve the own-definition edge by `seq < current
+    // seq`, which always points at the previous submission.
+    let current: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT seq,definition_id FROM jobs WHERE job_id=?",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     match dep {
         Dep::Job(id) => {
             let row: Option<(String, Option<i64>, i64)> = c
@@ -195,15 +209,32 @@ pub fn evaluate_edge_for(c: &Connection, job_id: &str, dep: &Dep) -> Result<Edge
             }
         }
         Dep::Def(def) => {
-            let row: Option<(String, String, Option<i64>, i64, Option<String>, i64, Option<i64>)> = c
-                .query_row(
-                    "SELECT job_id,state,exit_status,service,array_id,array_barrier,array_count FROM jobs \
-                     WHERE definition_id=? AND job_id<>? ORDER BY seq DESC LIMIT 1",
-                    params![def, job_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
+            let self_edge = current
+                .as_ref()
+                .and_then(|(_, d)| d.as_deref())
+                .map(|d| d == def.as_str())
+                .unwrap_or(false);
+            let row: Option<(String, String, Option<i64>, i64, Option<String>, i64, Option<i64>)> =
+                if self_edge {
+                    let seq = current.as_ref().map(|(s, _)| *s).unwrap_or(0);
+                    c.query_row(
+                        "SELECT job_id,state,exit_status,service,array_id,array_barrier,array_count FROM jobs \
+                         WHERE definition_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
+                        params![def, seq],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                } else {
+                    c.query_row(
+                        "SELECT job_id,state,exit_status,service,array_id,array_barrier,array_count FROM jobs \
+                         WHERE definition_id=? AND job_id<>? ORDER BY seq DESC LIMIT 1",
+                        params![def, job_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                };
             let Some((id, state, exit, service, array_id, array_barrier, array_count)) = row else {
                 return Ok(EdgeEval {
                     kind: "definition",

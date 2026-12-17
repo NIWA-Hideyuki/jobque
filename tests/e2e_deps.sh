@@ -265,4 +265,16 @@ wait_state "$SCID" A
 uds "KILL $SPID" >/dev/null
 wait_state "$SPID" A
 
+echo "== executionTime with an offset is promoted when due =="
+DUE=$(python3 - <<'PY'
+import datetime
+tz = datetime.timezone(datetime.timedelta(hours=9))
+print((datetime.datetime.now(tz) + datetime.timedelta(seconds=2)).isoformat(timespec="seconds"))
+PY
+)
+yy "$TD/exec_time.yaml" exec_time "  executionTime: \"$DUE\"" "exit 0"
+ETID=$(top submit "$TD/exec_time.yaml" --def-id exec_time | awk '{print $2}' | tr -d ',')
+wait_state "$ETID" A
+[ "$(field "$ETID" exit_status)" = "0" ] || { echo "executionTime job failed" >&2; exit 1; }
+
 echo "E2E DEPS OK"

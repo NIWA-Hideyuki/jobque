@@ -6,8 +6,9 @@
 //! it contains a header separator. The daemon logs the attempt to audit_log
 //! under `notify`, but never puts the payload or a secret in the audit row.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::db::Db;
 use crate::exec::RunnerConfig;
@@ -34,6 +35,16 @@ fn valid_email(addr: &str) -> bool {
         && !addr.contains('\r')
         && addr.contains('@')
         && addr.len() <= 320
+}
+
+/// Defense in depth for the Subject header: even if a name reached the store
+/// before validation was tightened, never let it terminate the header line.
+fn header_safe(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect()
 }
 
 fn payload(job: &Job, event: &str, reason: &str) -> serde_json::Value {
@@ -123,7 +134,7 @@ fn send_email(addr: &str, job: &Job, event: &str, body: &str) -> Result<(), Stri
     };
     let subject = format!(
         "[jobque] {} {} ({})",
-        job.job_name,
+        header_safe(&job.job_name, 160),
         verb,
         job.job_id
     );
@@ -139,13 +150,40 @@ fn send_email(addr: &str, job: &Job, event: &str, body: &str) -> Result<(), Stri
             "To: {}\nSubject: {}\nContent-Type: text/plain; charset=UTF-8\n\n{}\n",
             addr, subject, body
         );
-        stdin.write_all(mail.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = stdin.write_all(mail.as_bytes()) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    let status = {
+        // sendmail can block forever (stuck MTA/queue); deps::scan calls this
+        // synchronously from the daemon's main loop, so bound the wait.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("sendmail: timed out after 10s".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("sendmail: {}", e)),
+            }
+        }
+    };
+    if status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err);
+        }
+        Err(err.trim().to_string())
     }
 }
 
@@ -199,4 +237,17 @@ pub fn dispatch_event(
         let _ = db.audit("worker", "notify", "jobs", &job.job_id, &detail.to_string());
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_safe;
+
+    #[test]
+    fn subject_header_stays_on_one_line() {
+        assert_eq!(header_safe("evil\nBcc: attacker@example.com", 160), "evil Bcc: attacker@example.com");
+        assert_eq!(header_safe("a\r\nb", 160), "a  b");
+        let long = header_safe(&"x".repeat(500), 160);
+        assert_eq!(long.chars().count(), 160);
+    }
 }

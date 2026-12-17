@@ -234,38 +234,101 @@ pub fn submit_spec_as(
     Ok(ids)
 }
 
-/// Re-run a job regardless of state: back to Q, attempt+1, clear container.
-/// Does not consume retry_limit and does not reinitialize the environment.
+/// Re-run a job: back to Q, attempt+1, clear container.  A running or
+/// suspended job is refused: its worker still owns the attempt, and queuing
+/// the same row again would dispatch a second worker (two containers, two
+/// writers to the same output path) and let the old worker overwrite the new
+/// run's terminal state.  The state check is repeated in the UPDATE so a race
+/// between the read and the write cannot slip a running job through.
 pub fn rerun_job(db: &Db, job_id: &str, actor: &str) -> Result<()> {
+    let job = db
+        .get_job(job_id)?
+        .ok_or_else(|| format!("no such job: {}", job_id))?;
+    if matches!(job.state, JobState::R | JobState::S) {
+        return Err(format!(
+            "rerun blocked: job {} is {} (running or suspended); cancel it first",
+            job_id,
+            job.state.code()
+        ));
+    }
     if let Some(msg) = crate::deps::rerun_block(db, job_id)? {
         return Err(msg);
     }
     db.tx(|c| {
-        let j = c.query_row("SELECT attempt FROM jobs WHERE job_id=?", [job_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
         let now = iso_now();
-        c.execute("UPDATE jobs SET state='Q',attempt=?,resume_step=0,container_id=NULL,lease_expires_at=NULL,finished_at=NULL,exit_status=NULL,queued_at=?,updated_at=? WHERE job_id=?",
-            rusqlite::params![j + 1, now, now, job_id]).map_err(|e| e.to_string())?;
+        let changed = c
+            .execute(
+                "UPDATE jobs SET state='Q',attempt=attempt+1,resume_step=0,container_id=NULL,\
+                 lease_expires_at=NULL,finished_at=NULL,exit_status=NULL,suspended_at=NULL,\
+                 worker_pid=NULL,hold_types='[]',queued_at=?,updated_at=? \
+                 WHERE job_id=? AND state NOT IN ('R','S')",
+                rusqlite::params![now, now, job_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err(format!(
+                "rerun blocked: job {} started running while the rerun was requested",
+                job_id
+            ));
+        }
         Db::audit_tx(c, actor, "rerun", "jobs", job_id, "{}")?;
         Ok(())
     })
 }
 
-/// Set or clear a USER hold; when clearing, restore the previous state.
+/// Set or clear a USER hold.  Only waiting/held states can be held: holding a
+/// running job would leave the worker running while the row says H, and
+/// releasing it would put the same row back into Q and dispatch a second
+/// worker for the still-running attempt.  Terminal jobs cannot be resurrected
+/// by a hold/release cycle either.
 pub fn hold_job(db: &Db, job_id: &str, actor: &str, set: bool) -> Result<()> {
     db.tx(|c| {
-        let holds: String = c.query_row("SELECT COALESCE(hold_types,'[]') FROM jobs WHERE job_id=?", [job_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let (state, holds): (String, String) = c
+            .query_row(
+                "SELECT state,COALESCE(hold_types,'[]') FROM jobs WHERE job_id=?",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
         let mut v: Vec<String> = serde_json::from_str(&holds).unwrap_or_default();
         if set {
-            if !v.iter().any(|x| x == "USER") { v.push("USER".into()); }
-            c.execute("UPDATE jobs SET state='H',hold_types=?,updated_at=? WHERE job_id=?",
-                rusqlite::params![serde_json::to_string(&v).unwrap(), iso_now(), job_id]).map_err(|e| e.to_string())?;
+            if !matches!(state.as_str(), "Q" | "W" | "T" | "H") {
+                return Err(format!(
+                    "hold blocked: job {} is {} (only waiting/held jobs can be held)",
+                    job_id, state
+                ));
+            }
+            if !v.iter().any(|x| x == "USER") {
+                v.push("USER".into());
+            }
+            c.execute(
+                "UPDATE jobs SET state='H',hold_types=?,updated_at=? WHERE job_id=?",
+                rusqlite::params![serde_json::to_string(&v).unwrap(), iso_now(), job_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Db::audit_tx(c, actor, "hold", "jobs", job_id, "{}")?;
         } else {
+            if state != "H" {
+                return Err(format!(
+                    "release blocked: job {} is {} (not held)",
+                    job_id, state
+                ));
+            }
+            if !v.iter().any(|x| x == "USER") {
+                return Err(format!(
+                    "release blocked: job {} has no USER hold",
+                    job_id
+                ));
+            }
             v.retain(|x| x != "USER");
-            let state = if v.is_empty() { "Q" } else { "H" };
-            c.execute("UPDATE jobs SET state=?,hold_types=?,updated_at=? WHERE job_id=?",
-                rusqlite::params![state, serde_json::to_string(&v).unwrap(), iso_now(), job_id]).map_err(|e| e.to_string())?;
+            let new_state = if v.is_empty() { "Q" } else { "H" };
+            c.execute(
+                "UPDATE jobs SET state=?,hold_types=?,updated_at=? WHERE job_id=?",
+                rusqlite::params![new_state, serde_json::to_string(&v).unwrap(), iso_now(), job_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Db::audit_tx(c, actor, "release", "jobs", job_id, "{}")?;
         }
-        Db::audit_tx(c, actor, if set { "hold" } else { "release" }, "jobs", job_id, "{}")?;
         Ok(())
     })
 }

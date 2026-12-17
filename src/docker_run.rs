@@ -329,8 +329,8 @@ fn validate_label_assignment(spec: &str) -> Result<(), String> {
 /// Reject docker run options that would let a definition escape jobque's
 /// sandbox or inject host state.
 ///
-/// Ordinary options are allowed (`-e`, `-w`, `--hostname`, `--cpus`,
-/// `--memory`, `--cap-drop`, a named `-v`, `--entrypoint`, `--pull`, ...).
+/// Ordinary options are allowed (`-e`, `-w`, `--hostname`, `--entrypoint`,
+/// `--cap-drop`, a named `-v`, `--pull`, ...).
 /// These are refused:
 ///
 /// * privilege/capability escalation: `--privileged`, `--cap-add`,
@@ -398,6 +398,15 @@ fn validate_options(options: &[String]) -> Result<(), String> {
                 }
                 "restart" => return deny("jobque owns the container lifecycle"),
                 "gpus" => return deny("use the step's `resources.gpu`"),
+                // jobque applies mandatory resource limits; letting a run line
+                // repeat them would win (docker keeps the last value) and
+                // disable the caps (for example `--memory 0 --pids-limit -1`).
+                "cpus" | "memory" | "memory-swap" | "pids-limit" | "storage-opt" => {
+                    return deny("resource limits are controlled by the `resources` field and jobque's mandatory defaults");
+                }
+                "oom-kill-disable" => {
+                    return deny("disabling the OOM killer would let a job hang the host");
+                }
                 "network" | "net" => {
                     if let Some(v) = value {
                         if v == "host" || v.starts_with("container:") || v.starts_with("service:") {
@@ -647,7 +656,7 @@ mod tests {
     #[test]
     fn value_taking_options_do_not_swallow_the_wrong_token() {
         // The image follows the option value, not the option.
-        let r = parse("--env FOO=bar --hostname web --cpus 2 imagen ls").unwrap();
+        let r = parse("--env FOO=bar --hostname web --entrypoint /bin/sh imagen ls").unwrap();
         assert_eq!(r.image.as_deref(), Some("imagen"));
         assert_eq!(r.command, vec!["ls".to_string()]);
         assert_eq!(r.options.len(), 6);
@@ -667,12 +676,12 @@ mod tests {
     #[test]
     fn ordinary_docker_options_are_accepted() {
         let r = parse(
-            "--env FOO=bar --hostname web --cpus 2 --memory 1g --cap-drop NET_RAW \
+            "--env FOO=bar --hostname web --cap-drop NET_RAW \
              --network bridge --pull missing -v data:/data:ro -w /work imagen",
         )
         .unwrap();
         assert_eq!(r.image.as_deref(), Some("imagen"));
-        assert_eq!(r.options.len(), 18);
+        assert_eq!(r.options.len(), 14);
     }
 
     #[test]
@@ -717,6 +726,12 @@ mod tests {
             "-u 1000",
             "--restart always",
             "--gpus all",
+            "--pids-limit -1",
+            "--memory 0",
+            "--memory-swap 0",
+            "--cpus 8",
+            "--storage-opt size=10g",
+            "--oom-kill-disable",
             "-e NOVALUE",
             "-e 'JOBQUE_OUTPUT_PATH=/x'",
             "-e '1BAD=x'",

@@ -59,6 +59,13 @@ spec:
   class: batch
   steps: [{name: x, image: alpine, command: ["/bin/true"], resources: {memory: "16Xx"}}]
 '
+check_bad "job name control characters" 'apiVersion: jobque/v1
+kind: Job
+metadata: { name: "evil\nBcc: attacker@example.com" }
+spec:
+  class: batch
+  steps: [{name: x, image: alpine, command: ["/bin/true"]}]
+'
 check_bad "startOn after endOn" 'apiVersion: jobque/v1
 kind: Job
 metadata: { name: bad }
@@ -110,6 +117,26 @@ kill "$JQD_PID" 2>/dev/null; wait "$JQD_PID" 2>/dev/null || true; unset JQD_PID
 echo "== H5: restore OK prints counts =="
 OUT=$($JQ --db "$DB" --socket "$SOCK" restore "$TD/bak.db" 2>&1)
 echo "$OUT" | grep -q 'OK' && ok "restore OK" || bad "restore OK" "$OUT"
+
+echo "== H5: restore discards a stale WAL =="
+python3 - "$DB" <<'PY'
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("INSERT INTO meta(key,value) VALUES('after_backup','1')")
+os._exit(0)
+PY
+if [ -e "$DB-wal" ] || [ -e "$DB-shm" ]; then ok "stale WAL created"; else bad "stale WAL created" "no WAL left by the writer"; fi
+$JQ --db "$DB" --socket "$SOCK" restore "$TD/bak.db" >/dev/null 2>&1 \
+  && ok "restore with stale WAL" || bad "restore with stale WAL" "restore failed"
+if [ -e "$DB-wal" ] || [ -e "$DB-shm" ]; then bad "stale WAL removed" "still present"; else ok "stale WAL removed"; fi
+python3 - "$DB" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+rows = list(c.execute("SELECT value FROM meta WHERE key='after_backup'"))
+raise SystemExit(0 if not rows else 1)
+PY
+[ $? -eq 0 ] && ok "post-backup row did not reappear" || bad "post-backup row" "resurrected"
 
 echo "== M16: default backup under DB dir =="
 $JQ --db "$DB" backup >"$TD/bakout.txt" 2>&1

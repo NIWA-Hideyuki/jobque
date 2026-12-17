@@ -34,7 +34,8 @@ printf 's3cr3t-value\n' > "$TD/secrets/api_token"
 chmod 600 "$TD/secrets/api_token"
 cat > "$TD/tokens.json" <<'JSON'
 [
- {"name":"ci","token":"ci-token-0123456789abcdef","role":"submit"},
+ {"name":"ci","token":"ci-token-0123456789abcdef","role":"submit","secrets":["api_token"]},
+ {"name":"limited","token":"limited-token-0123456789abcdef","role":"submit"},
  {"name":"viewer","token":"view-token-0123456789abcdef","role":"view"},
  {"name":"root","token":"admin-token-0123456789abcdef","role":"admin"}
 ]
@@ -227,6 +228,9 @@ spec:
         API_TOKEN: api_token
 YAML
 SR=$(api POST /v1/jobs ci-token-0123456789abcdef "$TD/secret.yaml")
+[ "$(code POST /v1/jobs limited-token-0123456789abcdef "$TD/secret.yaml")" = "403" ] \
+  && echo "secret not enabled for limited token: 403" \
+  || { echo "limited token used a secret without its allowlist" >&2; exit 1; }
 SID=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["ids"][0])' <<<"$SR")
 wait_state "$SID" A >/dev/null
 [ "$(cat "$ALLOWED/out/secret.log")" = "s3cr3t-value" ]

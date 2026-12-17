@@ -621,7 +621,31 @@ pub fn restore(db_path: &str, socket_path: &str, path: &str) -> Result<String, S
     }
     let dst = home_expand(db_path);
     copy_file_preserve(&src_file, &dst).map_err(|e| format!("restore: {}", e))?;
+    // The replaced database must not inherit a WAL/SHM/journal left behind by
+    // the previous one (a crashed jobqd leaves them).  SQLite would replay
+    // those frames into the restored file on the next open, resurrecting data
+    // that was written after the backup and potentially corrupting pages.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = format!("{}{}", dst, suffix);
+        match std::fs::remove_file(&side) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "restore: remove stale {}: {}",
+                    side, e
+                ))
+            }
+        }
+    }
     let after = count_tables_path(&dst).unwrap_or([-1, -1, -1]);
+    // The count query opens the restored DB read-only; SQLite may create empty
+    // -wal/-shm sidecars for a WAL-mode header.  Remove them again so the
+    // restored directory contains only the database file (a later daemon start
+    // will recreate them as needed).
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", dst, suffix));
+    }
     if before != after {
         return Err(format!(
             "restore: verification failed (jobs {}/{} queues {}/{} defs {}/{})",

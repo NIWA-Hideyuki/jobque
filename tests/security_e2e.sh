@@ -37,6 +37,11 @@ for badrun in \
   "--ipc shareable alpine" \
   "--log-driver syslog alpine" \
   "--log-opt syslog-address=unix:///dev/log alpine" \
+  "--pids-limit -1 alpine" \
+  "--memory 0 alpine" \
+  "--cpus 8 alpine" \
+  "--storage-opt size=10g alpine" \
+  "--oom-kill-disable alpine" \
   "--label jobque.job_id=1 alpine"; do
   cat >"$TD/run-inject.yaml" <<YAML
 apiVersion: jobque/v1

@@ -97,6 +97,23 @@ pub(crate) fn validate_image(image: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Job display names are free-form (Japanese, spaces), but they must not carry
+/// control characters: the name is written into mail Subject headers and the
+/// plain-text jobqtop tables.  CR/LF there is a header-injection vector, and
+/// other controls break the table layout.
+fn validate_job_name(name: &str) -> Result<(), String> {
+    if name.chars().count() > 256 {
+        return Err("name must be at most 256 characters".into());
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("name must not contain control characters or line separators".into());
+    }
+    Ok(())
+}
+
 /// Environment keys must be portable shell identifiers and must not collide
 /// with the `JOBQUE_*` variables injected by the submission layer.
 fn validate_env_key(key: &str) -> Result<(), String> {
@@ -625,6 +642,9 @@ fn parse_value(root: &Value, db: Option<&Db>, allowed_root: Option<&str>) -> Res
         None | Some(Value::Null) => String::new(),
         Some(v) => string_or(as_mapping(v, "metadata")?, "name", "metadata.name", "")?,
     };
+    if !name.is_empty() {
+        validate_job_name(&name).map_err(|e| err("metadata.name", e))?;
+    }
 
     let class = string_or(s, "class", "spec.class", "batch")?;
     if let Some(db) = db {
@@ -1215,7 +1235,7 @@ spec:
         for flag in [
             "--env FOO=bar",
             "--hostname web",
-            "--cpus 2",
+            "--entrypoint /bin/sh",
             "-w /work",
             "--cap-drop NET_RAW",
             "-v data:/data:ro",
@@ -1471,5 +1491,23 @@ spec:
         assert!(e.message.contains("too deep"), "{}", e.message);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_names_are_single_line_and_bounded() {
+        assert!(validate_job_name("日本語 job").is_ok());
+        assert!(validate_job_name("a\nb").is_err());
+        assert!(validate_job_name("a\rb").is_err());
+        assert!(validate_job_name("a\u{1b}b").is_err());
+        assert!(validate_job_name(&"x".repeat(257)).is_err());
+        // The name is written into a mail Subject; a CR/LF must be rejected
+        // at parse time, not only escaped by the notifier.
+        let text = MINIMAL.replace(
+            "name: smoke",
+            "name: \"evil\\nBcc: attacker@example.com\"",
+        );
+        let e = parse_definition(&text, None, None).unwrap_err();
+        assert_eq!(e.path, "metadata.name");
+        assert!(e.message.contains("control"), "{}", e.message);
     }
 }

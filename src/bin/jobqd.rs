@@ -207,16 +207,28 @@ fn main() {
 }
 
 fn tick_transitions(db: &Db) -> Result<(), String> {
+    // Parse the timestamp instead of comparing text: executionTime may carry
+    // an RFC3339 offset (+09:00), which sorts completely differently from the
+    // UTC `iso_now()` string.  The old SQL comparison promoted a future
+    // +09:00 job hours late (and an offset past the UTC clock usually early,
+    // though queued_jobs then filtered it out).
+    let now_epoch = epoch_now();
     let now = iso_now();
-    db.tx(|c| {
-        c.execute("UPDATE jobs SET state='Q',queued_at=?,updated_at=? WHERE state='W' AND execution_time<=?",
-            rusqlite::params![now, now, now]).map_err(|e| e.to_string())?;
-        c.execute("UPDATE jobs SET state='Q',queued_at=?,updated_at=? WHERE state='T' AND execution_time<=?",
-            rusqlite::params![now, now, now]).map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
-    let _ = epoch_now();
-    let _ = iso_to(&now);
+    let jobs = db.list_jobs(Some(&[JobState::W, JobState::T]), None)?;
+    for j in jobs {
+        let due = j
+            .execution_time
+            .as_deref()
+            .and_then(iso_to)
+            .map(|t| t <= now_epoch)
+            .unwrap_or(false);
+        if due {
+            db.set_fields(
+                &j.job_id,
+                &[("state", "Q".into()), ("queued_at", now.clone())],
+            )?;
+        }
+    }
     Ok(())
 }
 

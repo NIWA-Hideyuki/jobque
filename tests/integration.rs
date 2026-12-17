@@ -351,6 +351,45 @@ spec:
 }
 
 #[test]
+fn periodic_submit_failure_advances_the_schedule_and_continues() {
+    let d = db();
+    d.meta_set("max_active_per_owner", "1").unwrap();
+    let td = std::env::temp_dir().join(format!(
+        "jqcat-fail-{}-{}",
+        std::process::id(),
+        SEQ.load(Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let dir = td.to_string_lossy().to_string();
+    for name in ["sched_a", "sched_b"] {
+        let text = format!(
+            "apiVersion: jobque/v1\nkind: Job\nmetadata: {{ name: {name} }}\nspec:\n  class: batch\n  steps:\n    - name: main\n      image: alpine\n      command: [\"/bin/echo\", \"tick\"]\n  schedule:\n    freq: daily\n    time: \"04:17\"\n"
+        );
+        catalog::save_definition(&d, &dir, name, &text, None).unwrap();
+    }
+    d.exec("UPDATE schedules SET next_run_at='2020-01-01T00:00:00Z'").unwrap();
+
+    // The first schedule fills the owner's single active slot; the second
+    // submission is rejected by quota.  The scan must still advance both
+    // next_run_at values instead of retrying the same occurrence forever.
+    catalog::periodic_scan(&d, &dir, "/tmp").unwrap();
+    let jobs = d.list_jobs(None, None).unwrap();
+    assert_eq!(jobs.len(), 1, "only one scheduled job should fit the quota");
+    let mut fired = 0;
+    let mut ran = 0;
+    for name in ["sched_a", "sched_b"] {
+        let s = d.get_schedule(name).unwrap().unwrap();
+        assert_ne!(s.next_run_at, "2020-01-01T00:00:00Z", "{name} did not advance");
+        fired += s.fired_count;
+        ran += s.run_count;
+    }
+    assert_eq!(fired, 2);
+    assert_eq!(ran, 1);
+    let _ = std::fs::remove_dir_all(td);
+}
+
+#[test]
 fn validation_rejects_bad_definitions() {
     assert!(yaml::parse_definition("apiVersion: nope\nkind: Job\nspec: {}", None, None).is_err());
     assert!(yaml::parse_definition("apiVersion: jobque/v1\nkind: Job\nspec:\n  class: nonexistent\n  steps:\n    - name: x\n      image: alpine\n      command: [\"/bin/true\"]\n", Some(&db()), None).is_err());
@@ -553,7 +592,41 @@ fn local_runner_requires_explicit_opt_in() {
     cfg.allow_local = false;
     let err = exec::run_job(&d, &ids[0], &cfg).unwrap_err();
     assert!(err.contains("local runner disabled"), "unexpected error: {err}");
-    assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().state, JobState::R);
+    // A refused runner must not leave the row R with no worker.
+    assert_eq!(d.get_job(&ids[0]).unwrap().unwrap().state, JobState::A);
+}
+
+#[test]
+fn setup_failure_finalizes_the_job_instead_of_leaving_it_r() {
+    let d = db();
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "local".into();
+    cfg.allow_local = true;
+    let id = submit(&d, &spec(VALID_BASE))[0].clone();
+    d.set_fields(&id, &[("state", "R".into())]).unwrap();
+
+    // Make the scratch work directory uncreatable: a regular file occupies it.
+    let work = format!("{}/.jobque/scratch/{}/work", root, id);
+    std::fs::create_dir_all(std::path::Path::new(&work).parent().unwrap()).unwrap();
+    std::fs::write(&work, "not a dir").unwrap();
+
+    let err = exec::run_job(&d, &id, &cfg).unwrap_err();
+    assert!(err.contains("mkdir"), "unexpected error: {err}");
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A, "setup failure must not stick in R");
+    assert_eq!(j.exit_status, Some(-1));
+    let details: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(&id), None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "fail")
+        .map(|r| r.detail)
+        .collect();
+    assert!(
+        details.iter().any(|d| d.contains("runner error")),
+        "{details:?}"
+    );
 }
 
 
@@ -1134,4 +1207,244 @@ spec:
         .into_iter().find(|j| j.job_name == "guard-child").unwrap();
     assert_eq!(child_job.state, JobState::A);
     assert_eq!(child_job.exit_status, Some(125));
+}
+
+#[test]
+fn rerun_and_hold_refuse_running_jobs_and_terminal_holds() {
+    let d = db();
+    let id = submit(&d, &spec(VALID_BASE))[0].clone();
+    d.set_fields(&id, &[("state", "R".into())]).unwrap();
+
+    let err = submit::rerun_job(&d, &id, "test").unwrap_err();
+    assert!(err.contains("running"), "{err}");
+    assert_eq!(d.get_job(&id).unwrap().unwrap().state, JobState::R);
+
+    let err = submit::hold_job(&d, &id, "test", true).unwrap_err();
+    assert!(err.contains("hold blocked"), "{err}");
+    assert_eq!(d.get_job(&id).unwrap().unwrap().state, JobState::R);
+
+    // Release is only valid on a USER-held job.
+    d.set_fields(&id, &[("state", "Q".into())]).unwrap();
+    let err = submit::hold_job(&d, &id, "test", false).unwrap_err();
+    assert!(err.contains("not held"), "{err}");
+
+    submit::hold_job(&d, &id, "test", true).unwrap();
+    assert_eq!(d.get_job(&id).unwrap().unwrap().state, JobState::H);
+    submit::hold_job(&d, &id, "test", false).unwrap();
+    assert_eq!(d.get_job(&id).unwrap().unwrap().state, JobState::Q);
+
+    // A terminal job must not be resurrected by hold/release.
+    d.set_fields(&id, &[("state", "A".into())]).unwrap();
+    let err = submit::hold_job(&d, &id, "test", true).unwrap_err();
+    assert!(err.contains("only waiting/held"), "{err}");
+    assert_eq!(d.get_job(&id).unwrap().unwrap().state, JobState::A);
+}
+
+#[test]
+fn restart_requeues_live_lease_r_and_s_jobs_without_consuming_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = db();
+    let root = unique_root();
+    let stubdir = unique_root();
+    let stub = format!("{}/docker-stub", stubdir);
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "docker".into();
+    cfg.docker = stub;
+
+    let id = submit(&d, &spec(VALID_BASE))[0].clone();
+    d.set_fields(
+        &id,
+        &[
+            ("state", "R".into()),
+            ("attempt", "3".into()),
+            ("resume_step", "1".into()),
+            ("lease_expires_at", iso_now()),
+        ],
+    )
+    .unwrap();
+
+    let id2 = submit(&d, &spec(VALID_BASE))[0].clone();
+    d.set_fields(
+        &id2,
+        &[
+            ("state", "S".into()),
+            ("attempt", "1".into()),
+            ("lease_expires_at", iso_now()),
+        ],
+    )
+    .unwrap();
+
+    exec::recover_on_start(&d, &cfg).unwrap();
+
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::Q);
+    assert_eq!(j.attempt, 4, "attempt is bumped for a fresh container name");
+    assert_eq!(j.resume_step, 1, "checkpoint step is preserved");
+    assert!(j.lease_expires_at.as_deref().unwrap_or("").is_empty());
+    let actions: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(&id), None)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.action)
+        .collect();
+    assert!(actions.iter().any(|a| a == "transition"), "{actions:?}");
+
+    let j = d.get_job(&id2).unwrap().unwrap();
+    assert_eq!(j.state, JobState::Q);
+    assert_eq!(j.attempt, 2);
+}
+
+#[test]
+fn restart_archives_a_local_runner_job_to_avoid_duplicate_execution() {
+    let d = db();
+    let root = unique_root();
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "local".into();
+    let id = submit(&d, &spec(VALID_BASE))[0].clone();
+    d.set_fields(
+        &id,
+        &[("state", "R".into()), ("lease_expires_at", iso_now())],
+    )
+    .unwrap();
+
+    exec::recover_on_start(&d, &cfg).unwrap();
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(-1));
+    let details: Vec<String> = d
+        .audit_rows(Some("jobs"), Some(&id), None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "fail")
+        .map(|r| r.detail)
+        .collect();
+    assert!(
+        details.iter().any(|d| d.contains("local runner")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn concurrent_self_dependency_waits_for_the_previous_run_not_the_newest() {
+    let d = db();
+    let boot = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: selfprev }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let boot_id = submit::submit_spec(
+        &d,
+        &boot,
+        &SubmitOpts { definition_id: Some("selfprev"), actor: "test", ..Default::default() },
+    )
+    .unwrap()[0]
+        .clone();
+    d.set_fields(&boot_id, &[("state", "A".into()), ("exit_status", "0".into())])
+        .unwrap();
+
+    let once = spec(r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: selfprev }
+spec:
+  dependsOn: [selfprev]
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+"#);
+    let a = submit::submit_spec(
+        &d,
+        &once,
+        &SubmitOpts { definition_id: Some("selfprev"), actor: "test", ..Default::default() },
+    )
+    .unwrap()[0]
+        .clone();
+    let b = submit::submit_spec(
+        &d,
+        &once,
+        &SubmitOpts { definition_id: Some("selfprev"), actor: "test", ..Default::default() },
+    )
+    .unwrap()[0]
+        .clone();
+
+    let diag = deps::diagnose(&d).unwrap();
+    assert!(diag.cycles.is_empty(), "cycles: {:?}", diag.cycles);
+
+    let mut scheduler = Scheduler::default();
+    let first = sched::dequeue_one(&d, &mut scheduler).unwrap().expect("first child is runnable");
+    assert_eq!(first.job_id, a, "the older run must go first");
+    assert!(
+        sched::dequeue_one(&d, &mut scheduler).unwrap().is_none(),
+        "the newer run must wait for the older one"
+    );
+
+    d.set_fields(&a, &[("state", "A".into()), ("exit_status", "0".into())])
+        .unwrap();
+    let second = sched::dequeue_one(&d, &mut scheduler).unwrap().expect("second child after the first succeeds");
+    assert_eq!(second.job_id, b);
+}
+
+#[test]
+fn secret_values_are_in_the_docker_environment_not_argv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = db();
+    let root = unique_root();
+    let stubdir = unique_root();
+    let sec = unique_root();
+    std::fs::set_permissions(&sec, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let secret_file = format!("{}/api_token", sec);
+    std::fs::write(&secret_file, "S3CR3T-VALUE-123\n").unwrap();
+    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let argv_path = format!("{}/argv.txt", stubdir);
+    let env_path = format!("{}/env.txt", stubdir);
+    let stub = format!("{}/docker-stub", stubdir);
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nexit 0\n",
+            argv_path, env_path
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let text = r#"
+apiVersion: jobque/v1
+kind: Job
+metadata: { name: secret-argv }
+spec:
+  steps:
+    - image: alpine
+      command: ["/bin/true"]
+      secrets:
+        API_TOKEN: api_token
+"#;
+    let id = submit(&d, &spec(text))[0].clone();
+    d.set_fields(&id, &[("state", "R".into())]).unwrap();
+
+    let mut cfg = RunnerConfig::new(&root);
+    cfg.runner = "docker".into();
+    cfg.docker = stub;
+    cfg.secrets_dir = Some(sec);
+    exec::run_job(&d, &id, &cfg).unwrap();
+
+    let argv = std::fs::read_to_string(&argv_path).unwrap();
+    assert!(
+        !argv.contains("S3CR3T-VALUE-123"),
+        "secret must not be in docker argv: {argv}"
+    );
+    assert!(argv.lines().any(|l| l == "API_TOKEN"), "argv should pass the key name: {argv}");
+    let env = std::fs::read_to_string(&env_path).unwrap();
+    assert!(env.contains("API_TOKEN=S3CR3T-VALUE-123"), "docker env should carry the value");
+    let j = d.get_job(&id).unwrap().unwrap();
+    assert_eq!(j.state, JobState::A);
+    assert_eq!(j.exit_status, Some(0));
 }

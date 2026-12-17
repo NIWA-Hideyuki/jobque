@@ -3,13 +3,13 @@
 | 項目 | 内容 |
 | --- | --- |
 | 文書名 | jobque 使用手引書 |
-| バージョン | 0.17.0（`src/model.rs` の `VERSION` と一致） |
+| バージョン | 0.17.1（`src/model.rs` の `VERSION` と一致） |
 | 作成日 | 2026-11-29 |
-| 更新日 | 2026-12-16 |
+| 更新日 | 2026-12-17 |
 | ステータス | 現行（実装済み動作を記載） |
 | 対象 | 単一ホスト。UDS はデーモンと同一 UID、HTTP API はトークン認証で別 UID から利用可 |
 | 関連資料 | `README.md`、`docs/実装仕様.md`、`docs/job設定方法説明書.md`、`docs/security_review.md`、`docs/イメージ別ジョブガイド.md` |
-| 改訂履歴 | 2026-12-16 0.17.0: §1.3 にオーケストレーションの範囲、§5.3.7 に循環の fail-all、`dependencyTimeoutSeconds`、`onDependencyFailure` と `after` 連鎖、`array.barrier`、service 親、TUI の `Q!`、通知イベント `dependency`/`stuck` を追記。2026-12-16 0.16.0: §5.3.7 に依存辺の投入時検査、実行時診断、`after` 欠落の自動終局、キャンセルの `A`/130 化、`jobqtop deps` を追記。2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
+| 改訂履歴 | 2026-12-17 0.17.1: セキュリティ／バグレビューの修正（rerun/hold の二重実行防止、secret の argv 露出、メールヘッダ注入、再起動時の R/S 復旧、自己依存の同時投入、API secret 許可リスト、restore の WAL 残存、資源フラグ再指定の拒否、HTTP の接続上限と期限、sendmail のタイムアウト、executionTime のオフセット）。2026-12-16 0.17.0: §1.3 にオーケストレーションの範囲、§5.3.7 に循環の fail-all、`dependencyTimeoutSeconds`、`onDependencyFailure` と `after` 連鎖、`array.barrier`、service 親、TUI の `Q!`、通知イベント `dependency`/`stuck` を追記。2026-12-16 0.16.0: §5.3.7 に依存辺の投入時検査、実行時診断、`after` 欠落の自動終局、キャンセルの `A`/130 化、`jobqtop deps` を追記。2026-12-15 0.15.0: lease をワーカ生存の確認に戻し、非 service ジョブも 30 秒ごとに更新するようにした。ジョブ全体の実行時間上限 `spec.maxRuntimeSeconds` を追加し、§5.3.8・§6.2・§6.3・§11 の 120 秒記述を実行時間の上限の説明に置き換えた。2026-12-15 目的別イメージの仕事と jobque での実行形を `docs/イメージ別ジョブガイド.md` に分離し、§5.5 から参照。2026-12-14 §5.3.6 に名前付きボリュームの生成・確認・削除（docker コマンド）を追加。0.14.0 の HTTP API・通知・クォータを §5.2.1〜5.2.3 に、依存・再試行と再開・secret を §5.3.7〜5.3.9 に分け、機能・目的と手順を追記。2026-12-10 構成を再整理（初期化を §3 へ移動、run の使い分けを詳細の前に移動、TUI 画面説明・クイックスタート・復元手順を追加）。§5.8 にバックアップの仕組み・restore の検証項目・監査ログ保持の説明を追加。2026-12-12 0.14.0 の HTTP API / 通知 / 依存 / ステップ再開 / secret / クォータを追記。2026-12-13 TUI の描画クリップ（端末幅・最終行）を §5.7.1 に追記。2026-11-29 初版。 |
 
 ## 目次
 
@@ -374,7 +374,7 @@ cancel・rerun を行うための入口である。UDS はデーモンと同一 
 
    ```json
    [
-     {"name": "ci", "token": "<長いランダム文字列>", "role": "submit"},
+     {"name": "ci", "token": "<長いランダム文字列>", "role": "submit", "secrets": ["api_token"]},
      {"name": "dash", "token": "<別のランダム文字列>", "role": "view"}
    ]
    ```
@@ -403,11 +403,12 @@ cancel・rerun を行うための入口である。UDS はデーモンと同一 
 | ロール | できること |
 | --- | --- |
 | `view` | GET のみ |
-| `submit` | GET と、自分のジョブの submit / rerun / cancel |
-| `admin` | 全操作（他 owner のジョブも含む） |
+| `submit` | GET と、自分のジョブの submit / rerun / cancel。`secrets` に列挙した参照名だけを使用可能 |
+| `admin` | 全操作（他 owner のジョブも含む）。secret の許可リストなしで全参照を使用可能 |
 
 API から投入したジョブの owner はトークンの `name` になる。監査ログの actor は
-`api:<name>` である。
+`api:<name>` である。`secrets` は省略でき、その場合 `submit` トークンは secret を
+一切参照できない（`403 secret '...' is not enabled for token '...'`）。
 
 | メソッド | パス | 用途 |
 | --- | --- | --- |
@@ -991,10 +992,14 @@ spec:
 
 - `secrets` は環境変数名 → ファイル名のマップで、最大 32 件。キーは `environment` と
   同じ規則で、`JOBQUE_` 接頭辞は使えない。
+- HTTP API 経由で投入する場合、`submit` トークンはトークン JSON の `secrets` 配列に
+  列挙された参照名しか使えない。列挙がないトークンは secret を参照できない（403）。
+  `admin` は制限されない。
 - ファイルは通常ファイルのみ（symlink 不可）、group/world 読み取り不可、64 KiB 以下、
   UTF-8。ディレクトリは 0700 の実ディレクトリ。
-- 値は `jobs.steps` / `jobs.environment` / `audit_log` に保存しない。未設定・欠落は
-  ステップ開始前の恒久失敗になる。
+- 値は `jobs.steps` / `jobs.environment` / `audit_log` に保存しない。docker ランナーでは
+  `docker run -e KEY` の形でキー名だけを argv に置き、値は docker CLI の環境変数で渡す
+  （`ps` に値が出ない）。未設定・欠落はステップ開始前の恒久失敗になる。
 - Vault / SOPS などは、外部エージェントがこのディレクトリへファイルを書き出す形で
   連携する。
 
@@ -1305,7 +1310,7 @@ jobqtop list
 | `run` に image を書いたら UID や隔離が変わった | §5.3.3 と §5.3.4 | 完全な行は profile と隔離フラグを外す。イメージの USER で動くのが意図した動作か確認する |
 | コンテナが `Permission denied` / `operation not permitted` で落ちる | `docker run` の実引数、UID、profile | `--cap-drop ALL` や `--user`、名前付きボリュームの所有者が原因。profile / 完全な行 / §5.3.5 を確認する |
 | ジョブが `max runtime exceeded` / `timeout exceeded` で止まる | `audit_log` の detail、F12 の `limits:` 行 | 定義した上限に達した。`maxRuntimeSeconds`（ジョブ全体）か `timeoutSeconds`（ステップ）を増やすか、処理を `array` で分割する |
-| デーモン再起動後に `stale lease on restart` | `audit_log` の detail | ワーカが lease の更新を止めたジョブの回収。再試行される |
+| デーモン再起動後に R/S ジョブが残る／再実行される | `audit_log` の detail、`jobqtop explain <id>` | docker ランナー: 起動時にコンテナを停止し、attempt を進めて Q に戻す（再実行）。ローカルランナー: 旧子プロセスを安全に停止できないため、二重実行を避けて A/-1 でアーカイブする。setup エラーは fail として記録される |
 | `run` の `-it` でログの改行が `\r\n` になる | ジョブのログ | pty 経由のため。`grep` で確認する（§5.3.4） |
 | デーモン状態が古い | TUI ヘッダ | `daemon_heartbeat` が 15 秒超で `stale` 表示 |
 | jobqd が起動しない | 実行 UID と DB 所有者 | UID 不一致、root 起動（`--allow-root` 必要）、local runner ゲート |

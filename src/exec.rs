@@ -626,21 +626,22 @@ fn fail(
 fn succeed(db: &Db, cfg: &RunnerConfig, job: &Job) {
     let now = iso_now();
     remove_scratch(cfg, &job.job_id, Some(job.attempt));
-    set_fields(
-        db,
-        &job.job_id,
-        &[
-            ("state", "C".into()),
-            ("exit_status", "0".into()),
-            ("finished_at", now.clone()),
-            ("lease_expires_at", "".into()),
-            ("container_id", "".into()),
-        ],
-    );
-    audit(db, "complete", &job.job_id, "{}");
+    // Complete and archive in one transaction.  The old C -> A pair could be
+    // interrupted between the two writes; a restart then left C behind, and
+    // recover_on_start did not know what to do with it, so dependents waited
+    // forever.  A single UPDATE is also what the notify/audit rows describe.
+    let _ = db.tx(|c| {
+        c.execute(
+            "UPDATE jobs SET state='A',exit_status=0,finished_at=?,lease_expires_at=NULL,\
+             container_id=NULL,updated_at=? WHERE job_id=?",
+            rusqlite::params![now, now, job.job_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Db::audit_tx(c, "worker", "complete", "jobs", &job.job_id, "{}")?;
+        Db::audit_tx(c, "worker", "archive", "jobs", &job.job_id, "{}")?;
+        Ok(())
+    });
     remove_scratch(cfg, &job.job_id, None);
-    set_fields(db, &job.job_id, &[("state", "A".into())]);
-    audit(db, "archive", &job.job_id, "{}");
     let mut terminal = job.clone();
     terminal.state = JobState::A;
     terminal.exit_status = Some(0);
@@ -709,7 +710,39 @@ fn docker_security_args(
 }
 
 /// Execute a job (all steps serially) and persist the terminal state.
+///
+/// Any error that escapes the worker is finalized here: `run_job_inner` has
+/// already recorded the failure for most paths, but setup failures (e.g. a
+/// scratch path that cannot be created) used to return early and leave the row
+/// R with no worker.  That stranded the job (and its class slot) until the
+/// next daemon restart.  The wrapper converts such an orphan attempt into a
+/// normal permanent/transient failure instead.
 pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
+    let result = run_job_inner(db, job_id, cfg);
+    if let Err(e) = &result {
+        if let Ok(Some(job)) = db.get_job(job_id) {
+            if job.state == JobState::R {
+                if cfg.runner == "docker" {
+                    stop_recovered_container(cfg, &job);
+                }
+                let reason = format!("runner error: {}", e);
+                let outcome = classify(&reason);
+                let _ = fail(
+                    db,
+                    cfg,
+                    &job,
+                    outcome,
+                    &reason,
+                    -1,
+                    job.resume_step.max(0) as usize,
+                );
+            }
+        }
+    }
+    result
+}
+
+fn run_job_inner(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
     // The local runner has no isolation boundary: refuse unless an operator
     // explicitly opted in when starting the daemon.
     if cfg.runner == "local" && !cfg.allow_local {
@@ -816,6 +849,11 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
             mounts.push((real, logical, !write));
         }
         let mut env = job.environment.clone();
+        // The row is the source of truth for the attempt and workdir; the
+        // environment captured at submission says attempt=1 and /work, which
+        // would mislead a retried job or a step with a custom working_dir.
+        env.insert("JOBQUE_ATTEMPT".into(), job.attempt.to_string());
+        env.insert("JOBQUE_WORKDIR".into(), workdir.clone());
         for (key, reference) in &step.secrets {
             if key.is_empty()
                 || key.to_ascii_uppercase().starts_with("JOBQUE_")
@@ -952,16 +990,26 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                 a.push("-v".into());
                 a.push(format!("{}:{}:rw", err_real.display(), err_path));
             }
-            for (k, v) in &env {
+            for (k, _v) in &env {
+                // Bare `-e KEY`: docker copies the value from this CLI's own
+                // environment, which we set below with Command::env.  Passing
+                // `-e KEY=VALUE` would put step secrets in argv, where another
+                // local user can read them from /proc/<pid>/cmdline.
                 a.push("-e".into());
-                a.push(format!("{}={}", k, v));
+                a.push(k.clone());
             }
+            let mut docker_env = env.clone();
             if let Some(p) = profile {
                 for (k, v) in &p.env {
-                    if !env.iter().any(|(ek, _)| ek == k) {
-                        a.push("-e".into());
-                        a.push(format!("{}={}", k, v));
+                    if !docker_env.contains_key(k) {
+                        docker_env.insert(k.clone(), v.clone());
                     }
+                }
+            }
+            for k in docker_env.keys() {
+                if !env.contains_key(k) {
+                    a.push("-e".into());
+                    a.push(k.clone());
                 }
             }
             for p in &step.ports {
@@ -990,6 +1038,7 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
             argv = a.clone();
             command = Command::new(&cfg.docker);
             command.args(&a);
+            command.envs(docker_env.iter());
         } else if step.run.is_some() || !step.volumes.is_empty() {
             // The local runner has no container: named volumes and -i/-t have
             // no meaning here, and silently ignoring them would change what
@@ -1067,6 +1116,13 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
         });
         let mut child_id = String::new();
         if cfg.runner == "docker" && job.service {
+            // `docker run -d` blocks through an image pull and container start;
+            // that can take minutes.  The lease was armed by dequeue, and the
+            // wait below is outside the refresh loop, so extend it for the
+            // startup phase and reset it once the container id is known.
+            let startup_lease = iso_from(epoch_now() + cfg.lease_seconds.max(600));
+            set_fields(db, job_id, &[("lease_expires_at", startup_lease.clone())]);
+            job.lease_expires_at = Some(startup_lease);
             let out = child
                 .take()
                 .unwrap()
@@ -1087,6 +1143,9 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
                 );
             }
             set_fields(db, job_id, &[("container_id", child_id.clone())]);
+            let lease = iso_from(epoch_now() + cfg.lease_seconds);
+            set_fields(db, job_id, &[("lease_expires_at", lease.clone())]);
+            job.lease_expires_at = Some(lease);
         }
 
         let mut step_clock = ActiveClock::new();
@@ -1235,10 +1294,33 @@ pub fn run_job(db: &Db, job_id: &str, cfg: &RunnerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Stop the container of an R/S job that was orphaned by a daemon restart.
+/// A service carries its real container id; a foreground run does not, so its
+/// deterministic name (`jq_<seq>_<attempt>_<step>`) is used with the step the
+/// worker was on (`resume_step` is the current step until that step succeeds).
+fn stop_recovered_container(cfg: &RunnerConfig, j: &Job) {
+    if cfg.runner != "docker" {
+        return;
+    }
+    let id = j.container_id.as_deref().unwrap_or("");
+    if !id.is_empty() {
+        let _ = container_stop(cfg, id);
+    }
+    let name = format!(
+        "jq_{}_{}_{}",
+        j.seq,
+        j.attempt,
+        j.resume_step.max(0)
+    );
+    if !id.is_empty() && name == id {
+        return;
+    }
+    let _ = container_stop(cfg, &name);
+}
+
 /// Startup recovery: orphan containers, suspended jobs and stale leases.
 pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
-    let jobs = db.list_jobs(None, None)?;
-    let now = epoch_now();
+    let mut jobs = db.list_jobs(None, None)?;
     let rs: Vec<&Job> = jobs
         .iter()
         .filter(|j| matches!(j.state, JobState::R | JobState::S))
@@ -1271,116 +1353,101 @@ pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
         }
     }
 
-    // 2. S jobs: resume (container present) or requeue without consuming a retry.
+    // 2. No worker thread survives a daemon restart, so every R/S row is
+    //    orphaned even when its lease has not expired yet.  Stop its container
+    //    and requeue it with a fresh attempt (which also isolates the
+    //    deterministic container name) without consuming retry_limit.  The
+    //    old code only recovered expired leases and left a freshly restarted
+    //    job R forever, occupying a class slot.  resume_step is preserved so a
+    //    checkpointed job restarts at the failed step.
     for j in &rs {
-        if j.state != JobState::S {
-            continue;
-        }
-        let id = j.container_id.clone().unwrap_or_default();
-        if !id.is_empty() && container_exists(cfg, &id) {
-            let _ = container_unpause(cfg, &id);
-            let delay = j
-                .suspended_at
-                .as_deref()
-                .and_then(iso_to)
-                .map(|t| (now - t).max(0))
-                .unwrap_or(0);
-            let shift = |v: Option<String>| v.and_then(|s| iso_to(&s)).map(|t| iso_from(t + delay));
-            let mut f: Vec<(&str, String)> =
-                vec![("state", "R".into()), ("suspended_at", "".into())];
-            if let Some(v) = shift(j.lease_expires_at.clone()) {
-                f.push(("lease_expires_at", v));
-            }
-            if let Some(v) = shift(j.started_at.clone()) {
-                f.push(("started_at", v));
-            }
-            db.set_fields(&j.job_id, &f)?;
-        } else {
-            // No container: restart from the beginning with a fresh queued_at
-            // and lease, without consuming a retry
-            let qat = iso_now();
+        if cfg.runner == "local" {
+            // A local runner child is reparented to init when jobqd dies and
+            // there is no recorded child pid/group to stop safely.  Retrying
+            // it would run the same command twice against the same output;
+            // archive the orphan instead.  (docker jobs have a deterministic
+            // container name and are stopped and requeued below.)
             db.set_fields(
                 &j.job_id,
                 &[
-                    ("state", "Q".into()),
-                    ("attempt", (j.attempt + 1).to_string()),
-                    ("queued_at", qat),
-                    ("container_id", "".into()),
+                    ("state", "A".into()),
+                    ("exit_status", "-1".into()),
+                    ("finished_at", iso_now()),
                     ("lease_expires_at", "".into()),
+                    ("container_id", "".into()),
                     ("suspended_at", "".into()),
                 ],
             )?;
             audit(
                 db,
-                "transition",
+                "fail",
                 &j.job_id,
-                "{\"from\":\"S\",\"to\":\"Q\",\"reason\":\"container gone; retry free\"}",
+                &serde_json::json!({
+                    "reason": "daemon restart: local runner child cannot be stopped after restart; archived to avoid duplicate execution",
+                    "attempt": j.attempt,
+                })
+                .to_string(),
             );
-        }
-    }
-
-    // 3. Stale leases in R: stop the container then take the transient path.
-    for j in &rs {
-        if j.state != JobState::R {
             continue;
         }
-        let expired = j
-            .lease_expires_at
-            .as_deref()
-            .and_then(iso_to)
-            .map(|t| t <= now)
-            .unwrap_or(false);
-        if expired {
-            let id = j.container_id.clone().unwrap_or_default();
-            if !id.is_empty() {
-                let _ = container_stop(cfg, &id);
-            }
-            fail(db, cfg, j, Outcome::Transient, "stale lease on restart", -1, j.resume_step.max(0) as usize)?;
-        }
-    }
-
-    // 3.5 A running service has no monitor thread after a daemon restart:
-    // stop its container and requeue so a fresh worker re-publishes it.
-    for j in &rs {
-        if j.state != JobState::R || !j.service {
-            continue;
-        }
-        // Step 3 may already have moved this job out of R.
-        if db
-            .get_job(&j.job_id)?
-            .map(|x| x.state)
-            .unwrap_or(JobState::A)
-            != JobState::R
-        {
-            continue;
-        }
-        let id = j.container_id.clone().unwrap_or_default();
-        if !id.is_empty() {
-            let _ = container_stop(cfg, &id);
-        }
+        stop_recovered_container(cfg, j);
+        let qat = iso_now();
         db.set_fields(
             &j.job_id,
             &[
                 ("state", "Q".into()),
                 ("attempt", (j.attempt + 1).to_string()),
-                ("queued_at", iso_now()),
+                ("queued_at", qat),
                 ("container_id", "".into()),
                 ("lease_expires_at", "".into()),
                 ("suspended_at", "".into()),
+                ("finished_at", "".into()),
+                ("started_at", "".into()),
             ],
         )?;
         audit(
             db,
             "transition",
             &j.job_id,
-            "{\"from\":\"R\",\"to\":\"Q\",\"reason\":\"service restarted after daemon restart\"}",
+            &serde_json::json!({
+                "from": j.state.code(),
+                "to": "Q",
+                "reason": "daemon restart: no worker survived; container stopped",
+            })
+            .to_string(),
         );
     }
 
-    // 4. Retry states left by a previous process go back to Q.  An E left by
-    // the pre-0.16 kill path (audit action `kill`) is a cancellation, not a
-    // crash: finalize it as A/130 so an upgrade cannot resurrect it.
+    // Refresh the snapshot: step 4/5 must see the requeued Q rows (otherwise
+    // step 5 deletes the scratch of a checkpointed job that was just moved
+    // from R to Q).
+    if !rs.is_empty() {
+        jobs = db.list_jobs(None, None)?;
+    }
+
+    // 3. Retry states left by a previous process go back to Q.  A C row left
+    //    by a crash between complete and archive is a successful job: finish
+    //    it.  An E left by the pre-0.16 kill path (audit action `kill`) is a
+    //    cancellation, not a crash: finalize it as A/130 so an upgrade cannot
+    //    resurrect it.
     for j in &jobs {
+        if j.state == JobState::C {
+            db.set_fields(
+                &j.job_id,
+                &[
+                    ("state", "A".into()),
+                    ("lease_expires_at", "".into()),
+                    ("container_id", "".into()),
+                ],
+            )?;
+            audit(
+                db,
+                "archive",
+                &j.job_id,
+                "{\"actor\":\"recovery\",\"from\":\"C\"}",
+            );
+            continue;
+        }
         if matches!(j.state, JobState::E | JobState::T) {
             if j.state == JobState::E {
                 let cancelled = db
@@ -1415,21 +1482,19 @@ pub fn recover_on_start(db: &Db, cfg: &RunnerConfig) -> Result<()> {
         }
     }
 
-    // 5. Orphan scratch: keep only S jobs whose container may still resume.
+    // 4. Orphan scratch: keep only jobs that can still resume.  A job that was
+    //    just requeued from R is Q now and is kept when it had completed at
+    //    least one step.
     if let Ok(rd) = std::fs::read_dir(scratch_root(cfg)) {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
-            let keep = rs.iter().any(|j| {
-                j.state == JobState::S
-                    && j.job_id == id
-                    && j.container_id
-                        .as_deref()
-                        .map(|c| !c.is_empty() && container_exists(cfg, c))
-                        .unwrap_or(false)
-            }) || jobs.iter().any(|j| {
+            let keep = jobs.iter().any(|j| {
                 j.job_id == id
                     && j.resume_step > 0
-                    && matches!(j.state, JobState::Q | JobState::W | JobState::T | JobState::E)
+                    && matches!(
+                        j.state,
+                        JobState::Q | JobState::W | JobState::T | JobState::E | JobState::S
+                    )
             });
             if !keep {
                 remove_scratch(cfg, &id, None);
