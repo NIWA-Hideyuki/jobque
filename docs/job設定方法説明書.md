@@ -783,7 +783,7 @@ jobqtop --db "$DB" --allowed-root "$ROOT" \
 | `spec.steps[0].environment: environment key may not use the reserved JOBQUE_ prefix` | 予約キーの使用 | 別の名前にする（`JOBQUE_` は jobque 専用）。 |
 | `spec.steps[0].outputs[0].dsn: path is not allowed` | ルート外へ抜ける（`..` など）、または `.jobque` を含む | ルート配下の論理パスにする。`.jobque` は内部予約。 |
 | `spec.steps: must be a non-empty array` | `steps` が空/未指定 | 1 ステップ以上書く。 |
-| `invalid YAML: ...` | インデント、クォート、タブ | スペース 2 粒のインデント、値のクォートを見直す。タブは使わない。 |
+| `invalid YAML: ...` | インデント、クォート、タブ | スペース 2 個のインデント、値のクォートを見直す。タブは使わない。 |
 | `spec.steps[0].image: must be a non-empty string` | `image` がなく、`run` にもない | `image` を指定するか、`run` にイメージを含める。 |
 | `spec.steps[0].image: must be a non-empty string (or give it in run)` | `run` にもイメージが無い | `run` にイメージを含めるか、`image` を指定する。 |
 | `spec.schedule.time: must be HH:MM` | `time` の書式 | `"22:00"` のように引用し、00:00〜23:59 にする。 |

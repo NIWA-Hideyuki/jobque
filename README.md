@@ -92,7 +92,7 @@ make install      # ~/.local/bin, systemd --user unit, 実行ディレクトリ,
 ```
 
 依存: Rust 1.85+ / C コンパイラ（rusqlite の bundled SQLite をビルド）/ Docker（本番実行時）。
-Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で相同ホスト実行に切り替えられる。
+Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で同一ホスト実行に切り替えられる。
 
 ## 構成
 
@@ -118,7 +118,7 @@ Docker が無い環境での開発・テストは `JOBQUE_RUNNER=local` で相�
 
 ## 用語: DSN（Data Source Name）
 
-DSN（Data Source Name）は「データの置き場所」を表す論理パスで、データベースの接続文字列ではない。`inputs` / `outputs` の `dsn`、ジョブの `output` / `error` に書く。`--allowed-root` からの論理パスで、`/data/x` は `<allowed-root>/data/x` に解決され、コンテナ内でも同じ `/data/x` にマウントされる。`.jobque` は内部予約、`..` でのルート外脱出は拒否。データは DSN で渡すのが基本（`run` は通常の docker オプションを受け付けるが、ホスト bind mount・`--privileged`・`--network host` などは検証で拒否。`steps[].volumes` は名前付きボリューム専用）。`--allowed-root` には絶対パス（または `~` 展開済み）を渡してください。相対パスだと実行時解決がずれ、dsn を使うジョブは実行時に A で失敗します（R では残りません）。
+DSN（Data Source Name）は「データの置き場所」を表す論理パスで、データベースの接続文字列ではない。`inputs` / `outputs` の `dsn`、ジョブの `output` / `error` に書く。`--allowed-root` からの論理パスで、`/data/x` は `<allowed-root>/data/x` に解決され、コンテナ内でも同じ `/data/x` にマウントされる。`.jobque` は内部予約、`..` でのルート外脱出は拒否。データは DSN で渡すのが基本（`run` は通常の docker オプションを受け付けるが、ホスト bind mount・`--privileged`・`--network host` などは検証で拒否。`steps[].volumes` は名前付きボリューム専用）。`--allowed-root` には絶対パス（または `~` 展開済み）を渡してください。相対パスだと実行時解決がずれ、dsn を使うジョブは実行時に A で失敗します（R のまま残りません）。
 
 ## 0.14 の追加機能
 
@@ -200,7 +200,7 @@ target/debug/jobqtop --db ... --socket ... --allowed-root ~/srv/jobque
 | 依存辺 | `bash tests/e2e_deps.sh` | 定義循環・未知 after・array 自己依存の拒否、--def-id ガード、kill の再起動耐久、欠落 after の A/125 終局、実行時循環の fail-all、失敗親 wait/fail、timeout 124、after 連鎖、array latest/barrier、service 親を確認 |
 | Docker 実行 | `bash tests/e2e_docker.sh` | 実コンテナ（alpine:latest, `network: none`, `pullPolicy: never`）が完了し出力を確認。`run: -it`、`run: --entrypoint`、`run: -u`、`run: --rm` と `command` 省略（貼り付けた `docker run` 行）、任意の docker オプション（`--env`・`--hostname`・名前付きボリュームの `-v`）、`steps[].volumes` の名前付きボリューム（別コンテナから読めること）も確認 |
 | イメージ許可リスト | `bash tests/e2e_user_images.sh` | `image add` で dry-run が通り `remove` で再び拒否、実コンテナ実行（ubuntu:latest）が完了することを確認 |
-| TUI | `python3 tests/tui_pty.py` | PTY 上でヘッダ・ job 行・F キーバーを描画、F4 フィルタ／F12 詳細のキー経路、依存 stuck の `Q!` と `N stuck`、exit code 0 を確認 |
+| TUI | `python3 tests/tui_pty.py` | PTY 上でヘッダ・job 行・F キーバーを描画、F4 フィルタ／F12 詳細のキー経路、依存 stuck の `Q!` と `N stuck`、exit code 0 を確認 |
 | TUI ヘッダ | `python3 tests/tui_header_pty.py` | 80x24・40 ジョブで、即時折り返し／遅延折り返しの両ホストモデルで 4 行ヘッダが残ることを確認 |
 | TUI 定義画面 | `python3 tests/tui_defs_pty.py` | F10 定義画面の a/e/d/Enter/s/p/v/r とナビゲーションを確認 |
 | TUI attach | `python3 tests/tui_attach_pty.py` | F12→a の全画面 attach（端末ハンドオーバ、stdin 転送、jobqtop 復帰）を確認 |

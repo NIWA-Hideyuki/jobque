@@ -91,7 +91,7 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
 | complete と archive が別トランザクションで、間でクラッシュすると C が残り依存子が永久待ちになる | 成功時は A への UPDATE と audit を1トランザクションにまとめ、起動時は残った C を A に完了させる。 |
 | 定期実行の submit 失敗が for ループ全体を止め、他の due スケジュールも発効しない／同一 schedule を連打する | submit 失敗はログして次の occurrence へ進め、他の schedule の処理を続ける。 |
 | `executionTime` の `+09:00` が UTC 文字列との辞書順比較で遅延する（実証済み） | `tick_transitions` は RFC3339 を epoch に変換して比較する。`e2e_deps.sh` にオフセット付きの期限テストを追加。 |
-| 定義の `metadata.name` が長大・制御文字を含める | 256 文字上限と制御文字拒否。jobqtop の表示崩れも防ぐ。 |
+| 定義の `metadata.name` が長大・制御文字を含む | 256 文字上限と制御文字拒否。jobqtop の表示崩れも防ぐ。 |
 
 ## 検証結果
 
@@ -144,7 +144,7 @@ DSN は「データの置き場所」を表す論理パスで、データベー�
   jobqtop のサブコマンド・TUI 手動 submit / dry-run と jobqd の実行時で二重に検証。
   実行時のユーザー追加（`jobqtop image add`）は DB の `allowed_images` テーブルに
   正規化・検証済みの値だけを保存し、jobqd がジョブ実行ごとに再読込する。監査は
-  `image_add` / `image_remove`。jobque のスレットモデル（DB・ソケット 0600 の
+  `image_add` / `image_remove`。jobque のスレッドモデル（DB・ソケット 0600 の
   単一 UID 運用、コンテナは `--cap-drop ALL` + no-new-privileges + 非 root）では
   デーモン所有者 UID と同等の主体に限られるが、厳格運用は jobqd と jobqtop の双方に
   `--no-user-images` を渡して起動時リストのみに限定できる。

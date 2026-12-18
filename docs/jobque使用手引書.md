@@ -322,7 +322,7 @@ jobqd --db ~/.local/state/jobque/jobque.db \
 | `--catalog-dir` | `~/.config/jobque/defs/` | 定義 YAML の置き場所 |
 | `--allowed-root` | `~/srv/jobque`（jobqtop。jobqd では必須） | dsn の論理ルート。成果物はここ配下 |
 | `--poll-interval` | 1 | ポーリング秒。0.2〜60 |
-| `--drain-timeout` | 300 | 停止時の排水待ち秒 |
+| `--drain-timeout` | 300 | 停止時の排出待ち秒 |
 | `--busy-timeout` | 5000 | SQLite の busy timeout (ms) |
 | `--metrics` | `~/.local/state/jobque/metrics.prom` | Prometheus 形式の出力先 |
 | `--persist-cursor` | 無効 | WRR カーソルを `meta` に保存 |
